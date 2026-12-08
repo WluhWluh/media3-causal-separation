@@ -1,0 +1,117 @@
+plugins {
+    alias(libs.plugins.android.library)
+    id("maven-publish")
+}
+
+group = providers.gradleProperty("GROUP").get()
+version = providers.gradleProperty("VERSION_NAME").get()
+
+android {
+    namespace = "io.github.wluhwluh.separation.core"
+    compileSdk = 37
+    ndkVersion = "30.0.16248370"
+
+    defaultConfig {
+        minSdk = 26
+        consumerProguardFiles("consumer-rules.pro")
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+        }
+
+        externalNativeBuild {
+            cmake {
+                arguments(
+                    "-DANDROID_STL=c++_static",
+                    "-DBS_TFC_TDF_BUILD_CLI=OFF",
+                    "-DBS_TFC_TDF_JNI_PREFIX=Java_io_github_wluhwluh_separation_core_runtime_BsTfcTdfNativeSessionJni",
+                )
+                targets("bs_tfc_tdf_cpu")
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+        }
+    }
+
+    publishing {
+        singleVariant("release") {
+            withSourcesJar()
+        }
+    }
+
+    lint {
+        abortOnError = true
+    }
+}
+
+kotlin {
+    compilerOptions {
+        optIn.add("kotlin.RequiresOptIn")
+    }
+    jvmToolchain(21)
+}
+
+dependencies {
+    api(libs.kotlinx.coroutines.android)
+    implementation(libs.okhttp)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.okhttp)
+    androidTestImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.ext.junit)
+}
+
+afterEvaluate {
+    publishing {
+        publications {
+            register<MavenPublication>("release") {
+                from(components["release"])
+                artifactId = "separation-core"
+                pom {
+                    name.set("media3-causal-separation: separation-core")
+                    description.set(
+                        "Pure Kotlin causal streaming DSP (1..24 channels), TFLite contract preflight, " +
+                            "model repository, and self-contained 4-ABI CPU inference runtime for Android.",
+                    )
+                    url.set("https://github.com/WluhWluh/media3-causal-separation")
+                    licenses {
+                        license {
+                            name.set("The Apache Software License, Version 2.0")
+                            url.set("https://www.apache.org/licenses/LICENSE-2.0.txt")
+                            distribution.set("repo")
+                        }
+                    }
+                    developers {
+                        developer {
+                            id.set("WluhWluh")
+                            name.set("WluhWluh")
+                            url.set("https://github.com/WluhWluh")
+                        }
+                    }
+                    scm {
+                        url.set("https://github.com/WluhWluh/media3-causal-separation")
+                        connection.set("scm:git:https://github.com/WluhWluh/media3-causal-separation.git")
+                        developerConnection.set("scm:git:ssh://git@github.com/WluhWluh/media3-causal-separation.git")
+                    }
+                }
+            }
+        }
+    }
+}

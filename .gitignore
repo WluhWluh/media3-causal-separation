@@ -1,0 +1,14 @@
+# Gradle / Kotlin / IDE
+.gradle/
+.kotlin/
+.idea/
+*.iml
+build/
+*/build/
+*/.cxx/
+.cxx/
+local.properties
+*.log
+*.apk
+*.aab
+*.aar
