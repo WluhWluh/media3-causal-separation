@@ -73,6 +73,8 @@ class PlaybackSeparationCoordinatorTest {
     private class FakeInnerAudioSink : AudioSink {
         var activeListener: AudioSink.Listener? = null
         var writtenBytesTotal = 0L
+        var flushCount = 0
+        var currentPositionUs: Long = AudioSink.CURRENT_POSITION_NOT_SET
         var playing = false
         private var playbackParams = PlaybackParameters.DEFAULT
         private var skipSilence = false
@@ -87,7 +89,7 @@ class PlaybackSeparationCoordinatorTest {
         override fun getFormatOffloadSupport(format: Format): AudioOffloadSupport =
             AudioOffloadSupport.DEFAULT_UNSUPPORTED
 
-        override fun getCurrentPositionUs(sourceEnded: Boolean): Long = AudioSink.CURRENT_POSITION_NOT_SET
+        override fun getCurrentPositionUs(sourceEnded: Boolean): Long = currentPositionUs
         override fun configure(audioSinkConfig: AudioSink.AudioSinkConfig) = Unit
         override fun play() {
             playing = true
@@ -133,6 +135,7 @@ class PlaybackSeparationCoordinatorTest {
         override fun disableTunneling() = Unit
         override fun setVolume(volume: Float) = Unit
         override fun flush() {
+            flushCount++
             writtenBytesTotal = 0L
         }
 
@@ -821,5 +824,51 @@ class PlaybackSeparationCoordinatorTest {
             customBridge.findSnoopedAudioFormat("ambisonics"),
         )
         coordinator.release()
+    }
+
+    @Test
+    fun pausedCommitAndResetBlendTriggerInnerRemixOnPlayWhilePreviewDoesNot() {
+        val fakeRuntime = FakeRuntimeProvider { Result.success(FakeInferenceSession()) }
+        val coordinator = createCoordinator(fakeRuntime)
+        try {
+            coordinator.restoreSavedBlend(0.0f)
+            val inner = FakeInnerAudioSink()
+            val sink = coordinator.wrapAudioSink(inner)
+            sink.configure(pcmConfig("coord-paused-blend"))
+            sink.play()
+            sink.flush()
+
+            coordinator.setEnabled(true)
+            pumpIntoRunningWet(coordinator, sink)
+            // Feed one more block so inner holds > 4096 frames.
+            sink.handleBuffer(makePcm16Buffer(4_096), 400_000L, 1)
+            Thread.sleep(30)
+            sink.handleBuffer(makePcm16Buffer(4_096), 500_000L, 1)
+
+            val flushesBefore = inner.flushCount
+            sink.pause()
+            inner.currentPositionUs = 20_000L
+
+            // Preview only while paused must NOT trigger an inner flush on play().
+            coordinator.previewBlend(1.0f)
+            sink.play()
+            assertEquals("previewBlend alone while paused must not flush inner", flushesBefore, inner.flushCount)
+
+            // Commit while paused triggers exactly one inner-only remix flush on play().
+            sink.pause()
+            coordinator.commitBlend(1.0f)
+            assertEquals("commitBlend must defer flush until play()", flushesBefore, inner.flushCount)
+            sink.play()
+            assertEquals("commitBlend while paused must remix inner on play()", flushesBefore + 1, inner.flushCount)
+
+            // Reset blend while paused also triggers inner remix on play() back to 0.5f.
+            sink.pause()
+            coordinator.resetBlend()
+            assertEquals(0.5f, coordinator.snapshot.value.savedBlend, 1e-6f)
+            sink.play()
+            assertEquals("resetBlend while paused must remix inner on play()", flushesBefore + 2, inner.flushCount)
+        } finally {
+            coordinator.release()
+        }
     }
 }

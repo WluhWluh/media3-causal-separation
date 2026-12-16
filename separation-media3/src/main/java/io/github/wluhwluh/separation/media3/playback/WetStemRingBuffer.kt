@@ -3,6 +3,11 @@ package io.github.wluhwluh.separation.media3.playback
 /**
  * Thread-safe SPSC frame-indexed ring buffer holding unmixed `(vocal, accomp)` float stems
  * produced by the separation worker thread and consumed on the ExoPlayer audio thread.
+ *
+ * When configured with [retainedTailFrames] > 0, consumed frames in
+ * `[max(streamStartFrame, readCursorFrame - retainedTailFrames), readCursorFrame)` remain
+ * physically protected from producer overwrites so paused blend/disable actions can re-mix
+ * unplayed downstream AudioTrack frames in memory without resetting causal model caches.
  */
 internal class WetStemRingBuffer {
 
@@ -17,36 +22,46 @@ internal class WetStemRingBuffer {
     private var vocalRing: FloatArray = EMPTY_FLOATS
     private var accompRing: FloatArray = EMPTY_FLOATS
     private var channelCount: Int = 0
+    private var retainedTailFrames: Int = 0
     private var capacityFrames: Int = 0
     private var activeGeneration: Long = 0L
 
-    // Logical valid range in absolute source frame coordinates is [readCursorFrame, writeCursorFrame).
+    // Logical stream origin & valid ranges in absolute source frame coordinates:
+    // - Unread producer lead: [readCursorFrame, writeCursorFrame)
+    // - Retained consumed tail: [oldestRetainedFrameLocked(), readCursorFrame)
+    private var streamStartFrame: Long = 0L
     private var readCursorFrame: Long = 0L
     private var writeCursorFrame: Long = 0L
 
     /**
-     * Configures (or reconfigures) backing arrays for [channelCount] and [capacityFrames], binding
-     * the ring to [generation] starting at absolute frame [startFrame].
+     * Configures (or reconfigures) backing arrays for [channelCount], [capacityFrames] of unread
+     * producer lead, and [retainedTailFrames] of post-read tail retention, binding the ring to
+     * [generation] starting at absolute frame [startFrame].
      */
     fun configure(
         channelCount: Int,
         capacityFrames: Int,
         generation: Long,
         startFrame: Long = 0L,
+        retainedTailFrames: Int = 0,
     ) {
         require(channelCount > 0) { "channelCount must be > 0, got $channelCount" }
         require(capacityFrames > 0) { "capacityFrames must be > 0, got $capacityFrames" }
         require(startFrame >= 0L) { "startFrame must be >= 0, got $startFrame" }
+        require(retainedTailFrames >= 0) { "retainedTailFrames must be >= 0, got $retainedTailFrames" }
 
-        val requiredFloats = Math.multiplyExact(capacityFrames, channelCount)
+        val totalCapacity = Math.addExact(capacityFrames, retainedTailFrames)
+        val requiredFloats = Math.multiplyExact(totalCapacity, channelCount)
         synchronized(lock) {
             if (vocalRing.size < requiredFloats) {
                 vocalRing = FloatArray(requiredFloats)
                 accompRing = FloatArray(requiredFloats)
             }
             this.channelCount = channelCount
-            this.capacityFrames = capacityFrames
+            this.retainedTailFrames = retainedTailFrames
+            this.capacityFrames = totalCapacity
             this.activeGeneration = generation
+            this.streamStartFrame = startFrame
             this.readCursorFrame = startFrame
             this.writeCursorFrame = startFrame
         }
@@ -60,6 +75,7 @@ internal class WetStemRingBuffer {
         require(startFrame >= 0L) { "startFrame must be >= 0, got $startFrame" }
         synchronized(lock) {
             activeGeneration = newGeneration
+            streamStartFrame = startFrame
             readCursorFrame = startFrame
             writeCursorFrame = startFrame
         }
@@ -67,7 +83,7 @@ internal class WetStemRingBuffer {
 
     /**
      * Appends [frameCount] aligned `(vocal, accomp)` frames emitted for [generation].
-     * Preserves unread frames if the ring does not have enough free capacity.
+     * Preserves both unread frames and the configured consumed tail if free capacity is insufficient.
      */
     fun writeStems(
         generation: Long,
@@ -87,8 +103,9 @@ internal class WetStemRingBuffer {
                 "Stem input bounds exceeded: offsetFrames=$srcOffsetFrames, frameCount=$frameCount, ch=$ch"
             }
 
-            val buffered = (writeCursorFrame - readCursorFrame).toInt()
-            val freeFrames = capacityFrames - buffered
+            val oldestProtected = oldestRetainedFrameLocked()
+            val occupied = (writeCursorFrame - oldestProtected).toInt()
+            val freeFrames = capacityFrames - occupied
             if (frameCount > freeFrames) {
                 return WriteStatus.BUFFER_FULL
             }
@@ -119,19 +136,34 @@ internal class WetStemRingBuffer {
     }
 
     /**
+     * Returns whether the entire half-open frame range `[startFrame, endFrameExclusive)` is still
+     * physically retained for [generation] (including consumed frames inside the retained tail).
+     */
+    fun hasRetainedRange(
+        generation: Long,
+        startFrame: Long,
+        endFrameExclusive: Long,
+    ): Boolean = synchronized(lock) {
+        if (generation != activeGeneration) return false
+        if (channelCount <= 0 || capacityFrames <= 0) return false
+        if (startFrame > endFrameExclusive) return false
+        startFrame >= oldestRetainedFrameLocked() && endFrameExclusive <= writeCursorFrame
+    }
+
+    /**
      * Returns how many contiguous wet frames are ready starting at [startFrame] for [generation].
-     * Returns `0` if [generation] is stale or [startFrame] lies outside `[readCursor, writeCursor)`.
+     * Returns `0` if [generation] is stale or [startFrame] lies outside `[oldestRetained, writeCursor)`.
      */
     fun availableFramesFrom(generation: Long, startFrame: Long): Int = synchronized(lock) {
         if (generation != activeGeneration) return 0
-        if (startFrame < readCursorFrame || startFrame >= writeCursorFrame) return 0
+        if (startFrame < oldestRetainedFrameLocked() || startFrame >= writeCursorFrame) return 0
         (writeCursorFrame - startFrame).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
     }
 
     /**
      * Copies up to [maxFrames] aligned `(vocal, accomp)` frames starting at [startFrame] into
-     * [outVocal] and [outAccomp] (from index 0). Optionally advances `readCursorFrame` past the
-     * copied frames when [advanceReadCursor] is `true`. Returns the frame count copied.
+     * [outVocal] and [outAccomp] (from index 0). Optionally advances `readCursorFrame` monotonically
+     * past the copied frames when [advanceReadCursor] is `true`. Returns the frame count copied.
      */
     fun readStems(
         generation: Long,
@@ -146,7 +178,7 @@ internal class WetStemRingBuffer {
             if (generation != activeGeneration) return 0
             val ch = channelCount
             if (ch <= 0 || capacityFrames <= 0) return 0
-            if (startFrame < readCursorFrame || startFrame >= writeCursorFrame) return 0
+            if (startFrame < oldestRetainedFrameLocked() || startFrame >= writeCursorFrame) return 0
 
             val available = (writeCursorFrame - startFrame).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
             val outCapFrames = minOf(outVocal.size, outAccomp.size) / ch
@@ -165,7 +197,10 @@ internal class WetStemRingBuffer {
             }
 
             if (advanceReadCursor) {
-                readCursorFrame = startFrame + count.toLong()
+                val nextRead = startFrame + count.toLong()
+                if (nextRead > readCursorFrame) {
+                    readCursorFrame = nextRead
+                }
             }
             return count
         }
@@ -184,6 +219,10 @@ internal class WetStemRingBuffer {
         }
     }
 
+    private fun oldestRetainedFrameLocked(): Long {
+        return maxOf(streamStartFrame, readCursorFrame - retainedTailFrames.toLong())
+    }
+
     private fun frameToSlot(frameIndex: Long): Int {
         return (frameIndex % capacityFrames.toLong()).toInt()
     }
@@ -191,11 +230,18 @@ internal class WetStemRingBuffer {
     companion object {
         private const val DEFAULT_CAPACITY_WINDOW_MS = 800L
         private const val MIN_CAPACITY_FRAMES = 16_384
+        private const val DEFAULT_RETAINED_TAIL_WINDOW_MS = 1_000L
+        private const val MIN_RETAINED_TAIL_FRAMES = 44_100
         private val EMPTY_FLOATS = FloatArray(0)
 
         fun defaultCapacityFrames(sampleRateHz: Int): Int {
             val scaled = ((sampleRateHz.toLong() * DEFAULT_CAPACITY_WINDOW_MS) / 1_000L).toInt()
             return maxOf(MIN_CAPACITY_FRAMES, scaled)
+        }
+
+        fun defaultRetainedTailFrames(sampleRateHz: Int): Int {
+            val scaled = ((sampleRateHz.toLong() * DEFAULT_RETAINED_TAIL_WINDOW_MS) / 1_000L).toInt()
+            return maxOf(MIN_RETAINED_TAIL_FRAMES, scaled)
         }
     }
 }

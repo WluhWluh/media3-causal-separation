@@ -105,6 +105,51 @@ class PlaybackSeparationPrimitivesTest {
         assertArrayEquals(floatArrayOf(0.25f, 0.0f, 0.0f, -0.5f), clean, 0.0f)
     }
 
+    @Test
+    fun dryHistoryRingReplayTailExpandsRetentionWithoutGrowingPrimeHistory() {
+        val format = SeparationAudioFormat(44_100, 2, PcmEncoding.PCM_16BIT)
+        val ring = DryHistoryRingBuffer()
+        ring.configure(format = format, leadCapacityFrames = 10, historyFrames = 4, replayTailFrames = 12)
+
+        assertEquals(4, ring.historyFrames)
+        assertEquals(22, ring.capacityFrames)
+
+        val totalFrames = 50
+        val allFloats = FloatArray(totalFrames * 2) { idx ->
+            val frame = idx / 2
+            val ch = idx % 2
+            ((frame + 1) * (if (ch == 0) 1 else -1)) / 64.0f
+        }
+        var cursor = 0
+        while (cursor < totalFrames) {
+            val chunk = minOf(5, totalFrames - cursor)
+            assertEquals(chunk, ring.appendFloat(allFloats, sourceOffsetFrames = cursor, frameCount = chunk))
+            cursor += chunk
+            if (ring.bufferedLeadFrames > 5) {
+                ring.advanceWriteCursorBy(ring.bufferedLeadFrames - 5)
+            }
+        }
+
+        val w = ring.writeCursorFrames
+        // Prime history default must stay bounded by historyFrames (4), not replayTailFrames (12).
+        val primeOut = FloatArray(12 * 2)
+        assertEquals(4, ring.copyHistoryEndingAt(anchorFrame = w, dest = primeOut))
+
+        // Full 12-frame replay tail before writeCursor must remain physically intact across wrap-arounds.
+        assertTrue(ring.hasRetainedRange(w - 12L, w))
+        assertFalse(ring.hasRetainedRange(w - 20L, w))
+
+        val pcmOut = ByteBuffer.allocate(12 * format.frameSizeBytes).order(ByteOrder.LITTLE_ENDIAN)
+        assertTrue(ring.writeRangeToPcm(startFrame = w - 12L, frameCount = 12, dest = pcmOut))
+        pcmOut.flip()
+        val decoded = FloatArray(12 * 2)
+        PcmFloatConverter.pcmToFloat(pcmOut, decoded, 0, 12, 2, PcmEncoding.PCM_16BIT)
+        val startIdx = (w - 12L).toInt() * 2
+        for (i in decoded.indices) {
+            assertEquals(allFloats[startIdx + i], decoded[i], 1.0f / 32_768.0f + 1e-6f)
+        }
+    }
+
     // -------------------------------------------------------------------------
     // WetStemRingBuffer
     // -------------------------------------------------------------------------
@@ -154,6 +199,57 @@ class PlaybackSeparationPrimitivesTest {
             ring.writeStems(1L, vocalA, accompA, 6),
         )
         assertEquals(0L, ring.wetReadyCursor(2L))
+    }
+
+    @Test
+    fun wetStemRingRetainedTailSurvivesWrapAroundAndReadWithoutAdvancing() {
+        val ring = WetStemRingBuffer()
+        ring.configure(
+            channelCount = 2,
+            capacityFrames = 6,
+            generation = 1L,
+            startFrame = 100L,
+            retainedTailFrames = 4,
+        )
+
+        val vocalA = FloatArray(6 * 2) { i -> 0.10f + i * 0.01f }
+        val accompA = FloatArray(6 * 2) { i -> -0.10f - i * 0.01f }
+        assertEquals(WetStemRingBuffer.WriteStatus.WRITTEN, ring.writeStems(1L, vocalA, accompA, 6))
+
+        val consumedV = FloatArray(6 * 2)
+        val consumedA = FloatArray(6 * 2)
+        assertEquals(6, ring.readStems(1L, 100L, 6, consumedV, consumedA))
+
+        // Consumed tail [102, 106) is protected; writing 6 unread frames [106, 112) wraps cleanly.
+        val vocalB = FloatArray(6 * 2) { i -> 0.50f + i * 0.01f }
+        val accompB = FloatArray(6 * 2) { i -> -0.50f - i * 0.01f }
+        assertEquals(WetStemRingBuffer.WriteStatus.WRITTEN, ring.writeStems(1L, vocalB, accompB, 6))
+
+        // 4 retained + 6 unread = 10 total capacity -> 1 extra frame must hit BUFFER_FULL to protect tail.
+        assertEquals(
+            WetStemRingBuffer.WriteStatus.BUFFER_FULL,
+            ring.writeStems(1L, FloatArray(2), FloatArray(2), 1),
+        )
+
+        assertTrue(ring.hasRetainedRange(1L, 102L, 106L))
+        assertFalse(ring.hasRetainedRange(1L, 101L, 106L))
+        assertFalse(ring.hasRetainedRange(2L, 102L, 106L))
+
+        // Non-advancing read over retained tail [102, 106) recovers exact stems without moving readCursor.
+        val tailV = FloatArray(4 * 2)
+        val tailA = FloatArray(4 * 2)
+        assertEquals(4, ring.readStems(1L, 102L, 4, tailV, tailA, advanceReadCursor = false))
+        for (i in 0 until 4 * 2) {
+            assertEquals(vocalA[2 * 2 + i], tailV[i], 0.0f)
+            assertEquals(accompA[2 * 2 + i], tailA[i], 0.0f)
+        }
+
+        // Unread [106, 112) remains completely intact after non-advancing tail replay.
+        val nextV = FloatArray(6 * 2)
+        val nextA = FloatArray(6 * 2)
+        assertEquals(6, ring.readStems(1L, 106L, 6, nextV, nextA))
+        assertArrayEquals(vocalB, nextV, 0.0f)
+        assertArrayEquals(accompB, nextA, 0.0f)
     }
 
     // -------------------------------------------------------------------------

@@ -586,7 +586,7 @@ class PlaybackSeparationCoordinator internal constructor(
             }
             publishStateLocked()
         }
-        sinkToUpdate?.setUserBlend(sanitized)
+        sinkToUpdate?.setUserBlend(sanitized, isCommit = false)
     }
 
     /**
@@ -650,7 +650,7 @@ class PlaybackSeparationCoordinator internal constructor(
             publishStateLocked()
             activeBinding?.audioSink
         }
-        sink?.setUserBlend(sanitized)
+        sink?.setUserBlend(sanitized, isCommit = false)
     }
 
     /**
@@ -673,7 +673,7 @@ class PlaybackSeparationCoordinator internal constructor(
             publishStateLocked()
         }
 
-        sink?.setUserBlend(sanitized)
+        sink?.setUserBlend(sanitized, isCommit = true)
         unsupportedToEmit?.let { reason ->
             _playbackEvents.tryEmit(
                 SeparationPlaybackEvent.UnsupportedTrackBypassed(

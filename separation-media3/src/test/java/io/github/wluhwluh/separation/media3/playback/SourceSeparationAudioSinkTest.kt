@@ -26,12 +26,16 @@ import io.github.wluhwluh.separation.media3.model.UnsupportedNoticeTrigger
 import io.github.wluhwluh.separation.core.repository.SourceSeparationModelRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.sin
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -124,6 +128,7 @@ class SourceSeparationAudioSinkTest {
 
         override fun play() {
             playing = true
+            events.add("play")
         }
 
         override fun pause() {
@@ -234,6 +239,7 @@ class SourceSeparationAudioSinkTest {
 
     private class FakeInferenceSession(
         private val runHook: (() -> Unit)? = null,
+        private val vocalScale: Float = 0.5f,
     ) : SourceSeparationInferenceSession {
         override val actualCpuThreads = 4
         val closed = AtomicBoolean(false)
@@ -248,10 +254,10 @@ class SourceSeparationAudioSinkTest {
             vocalOutput: FloatArray,
         ) {
             runHook?.invoke()
-            // Emit half-amplitude spectrum as vocal so vocal & accomp are both clearly non-zero.
+            // Emit scaled spectrum as vocal so vocal & accomp are both clearly non-zero.
             val n = minOf(packedInput.size, vocalOutput.size)
             for (i in 0 until n) {
-                vocalOutput[i] = packedInput[i] * 0.5f
+                vocalOutput[i] = packedInput[i] * vocalScale
             }
             runCount.incrementAndGet()
         }
@@ -298,6 +304,7 @@ class SourceSeparationAudioSinkTest {
     private class Harness(
         val sessionRunHook: (() -> Unit)? = null,
         val createSessionHook: (() -> Result<FakeInferenceSession>)? = null,
+        val vocalScale: Float = 0.5f,
         val passthroughProbe: PassthroughFallbackProbe = DefaultPassthroughFallbackProbe(
             ffmpegSupports = { it == MimeTypes.AUDIO_AC3 },
             mediaCodecHasPcmDecoder = { false },
@@ -321,7 +328,7 @@ class SourceSeparationAudioSinkTest {
         val phaseHistory = CopyOnWriteArrayList<SeparationSessionPhase>()
 
         val runtimeProvider = FakeRuntimeProvider {
-            createSessionHook?.invoke() ?: Result.success(FakeInferenceSession(sessionRunHook))
+            createSessionHook?.invoke() ?: Result.success(FakeInferenceSession(sessionRunHook, vocalScale))
         }
 
         private var sinkRef: SourceSeparationAudioSink? = null
@@ -420,14 +427,17 @@ class SourceSeparationAudioSinkTest {
         channelCount: Int = 2,
         pcmEncoding: Int = C.ENCODING_PCM_16BIT,
         mime: String = MimeTypes.AUDIO_RAW,
+        encoderDelay: Int = Format.NO_VALUE,
     ): AudioSink.AudioSinkConfig {
-        val fmt = Format.Builder()
+        val fmtBuilder = Format.Builder()
             .setSampleMimeType(mime)
             .setSampleRate(sampleRateHz)
             .setChannelCount(channelCount)
             .setPcmEncoding(pcmEncoding)
-            .build()
-        return AudioSink.AudioSinkConfig.Builder(fmt)
+        if (encoderDelay != Format.NO_VALUE) {
+            fmtBuilder.setEncoderDelay(encoderDelay)
+        }
+        return AudioSink.AudioSinkConfig.Builder(fmtBuilder.build())
             .setMediaPeriodId(MediaSource.MediaPeriodId(periodUid))
             .build()
     }
@@ -438,6 +448,56 @@ class SourceSeparationAudioSinkTest {
         for (s in shorts) buf.putShort(s)
         buf.flip()
         return buf
+    }
+
+    private fun makeSinePcm16Bytes(
+        totalFrames: Int,
+        sampleRateHz: Int = 44_100,
+        channelCount: Int = 2,
+        freqHz: Double = 440.0,
+        amplitude: Double = 0.6,
+    ): ByteArray {
+        val buf = ByteBuffer.allocate(totalFrames * channelCount * 2).order(ByteOrder.LITTLE_ENDIAN)
+        for (f in 0 until totalFrames) {
+            val vL = sin(2.0 * PI * freqHz * f.toDouble() / sampleRateHz.toDouble()) * amplitude
+            val vR = sin(2.0 * PI * (freqHz * 1.25) * f.toDouble() / sampleRateHz.toDouble()) * amplitude
+            val sL = (vL * 32_767.0).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            val sR = (vR * 32_767.0).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            buf.putShort(sL)
+            if (channelCount > 1) {
+                buf.putShort(sR)
+                for (c in 2 until channelCount) buf.putShort(sL)
+            }
+        }
+        return buf.array()
+    }
+
+    private fun slicePcm16Buffer(allBytes: ByteArray, startFrame: Int, frameCount: Int, channelCount: Int = 2): ByteBuffer {
+        val frameBytes = channelCount * 2
+        val copy = allBytes.copyOfRange(startFrame * frameBytes, (startFrame + frameCount) * frameBytes)
+        return ByteBuffer.wrap(copy).order(ByteOrder.LITTLE_ENDIAN)
+    }
+
+    private fun concatChunksBytes(chunks: List<Pair<Long, ByteArray>>): ByteArray {
+        val total = chunks.sumOf { it.second.size }
+        val out = ByteArray(total)
+        var offset = 0
+        for ((_, bytes) in chunks) {
+            bytes.copyInto(out, offset)
+            offset += bytes.size
+        }
+        return out
+    }
+
+    private fun meanAbsPcm16(bytes: ByteArray): Double {
+        if (bytes.size < 2) return 0.0
+        val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        var sum = 0.0
+        val count = bytes.size / 2
+        repeat(count) {
+            sum += abs(bb.short.toDouble()) / 32_768.0
+        }
+        return sum / count.toDouble()
     }
 
     // -------------------------------------------------------------------------
@@ -1090,6 +1150,641 @@ class SourceSeparationAudioSinkTest {
         } finally {
             sessionGate.countDown()
             h.shutdown()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Paused In-Memory Inner Remix (Zero-Rewarm Blend Commit & Disable)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun pausedBlendCommitRemixesUnplayedInnerFramesWithoutResettingCausalCaches() {
+        val h = Harness(vocalScale = 0.25f, pausedEligible = true)
+        try {
+            val allPcm = makeSinePcm16Bytes(totalFrames = 24_576)
+            h.sink.configure(pcmConfig("paused-blend"))
+            h.sink.setSeparationEnabled(enabled = true, blend = 0.0f)
+            h.waitForSessionReady()
+            h.sink.play()
+            h.sink.flush()
+
+            // Feed 4 blocks (16,384 frames) at blend = 0.0 (vocal = 0.25 * dry) into RUN_WET.
+            var fedFrames = 0
+            repeat(4) { block ->
+                val ptsUs = SourceSeparationAudioSink.framesToDurationUs(fedFrames.toLong(), 44_100)
+                assertTrue(h.sink.handleBuffer(slicePcm16Buffer(allPcm, fedFrames, 4_096), ptsUs, 1))
+                fedFrames += 4_096
+                h.waitForWetFrames(maxOf(2_560, fedFrames - 2_048))
+            }
+            // One extra pump so wet frames up through ~14,848 frames are written into inner.
+            assertTrue(
+                h.sink.handleBuffer(
+                    slicePcm16Buffer(allPcm, fedFrames, 1_024),
+                    SourceSeparationAudioSink.framesToDurationUs(fedFrames.toLong(), 44_100),
+                    1,
+                ),
+            )
+            fedFrames += 1_024
+            assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, h.sink.currentState)
+
+            val wBeforePause = (h.inner.writtenBytesTotal / 4L).toInt()
+            assertTrue("Expected > 10,000 wet frames written before pause, got $wBeforePause", wBeforePause > 10_000)
+            val prePauseMeanAbs = meanAbsPcm16(concatChunksBytes(h.inner.writtenChunks))
+
+            val session = h.runtimeProvider.createdSessions.single()
+            val resetsBefore = session.resetCount.get()
+            val flushesBefore = h.inner.flushCount
+
+            // Pause at F_play = 4,096 (leaving [4,096, W) unplayed inside inner).
+            val fPlay = 4_096
+            val fPlayPtsUs = SourceSeparationAudioSink.framesToDurationUs(fPlay.toLong(), 44_100)
+            h.sink.pause()
+            h.inner.currentPositionUs = fPlayPtsUs
+
+            // Preview while paused must NOT flush or trigger TrackSelector refill.
+            h.sink.setUserBlend(1.0f, isCommit = false)
+            assertEquals(flushesBefore, h.inner.flushCount)
+            assertEquals(0, h.trackBridge.refillTriggers)
+
+            // Commit while paused still defers work until play() with zero TrackSelector refill.
+            h.sink.setUserBlend(1.0f, isCommit = true)
+            assertEquals(flushesBefore, h.inner.flushCount)
+            assertEquals(0, h.trackBridge.refillTriggers)
+
+            val chunksBeforePlay = h.inner.writtenChunks.size
+            val eventsBeforePlay = h.inner.events.size
+            h.sink.play()
+
+            // Verify single inner-only flush + in-memory remix BEFORE inner.play(), zero cache reset!
+            assertEquals(flushesBefore + 1, h.inner.flushCount)
+            assertEquals(0, h.trackBridge.refillTriggers)
+            assertEquals("Causal caches must never reset on paused blend commit", resetsBefore, session.resetCount.get())
+            assertEquals(1, h.runtimeProvider.createdSessions.size)
+            assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, h.sink.currentState)
+
+            val newEvents = h.inner.events.subList(eventsBeforePlay, h.inner.events.size)
+            val flushIdx = newEvents.indexOf("flush")
+            val firstWriteIdx = newEvents.indexOfFirst { it.startsWith("write:") }
+            val playIdx = newEvents.indexOf("play")
+            assertTrue("flush must precede remixed writes ($newEvents)", flushIdx in 0 until firstWriteIdx)
+            assertTrue("remixed writes must precede inner.play() ($newEvents)", firstWriteIdx in 0 until playIdx)
+
+            val remixedChunks = h.inner.writtenChunks.subList(chunksBeforePlay, h.inner.writtenChunks.size)
+            assertEquals(fPlayPtsUs, remixedChunks.first().first)
+            val remixedBytes = concatChunksBytes(remixedChunks)
+            assertEquals("Remixed frame count must cover exact [F_play, W)", (wBeforePause - fPlay) * 4, remixedBytes.size)
+
+            // blend=1.0 (accomp = 0.75 * dry) must be ~3x louder than blend=0.0 (vocal = 0.25 * dry).
+            val remixedMeanAbs = meanAbsPcm16(remixedBytes)
+            assertTrue(
+                "Expected remixed blend=1.0 meanAbs ($remixedMeanAbs) > 2.2x blend=0.0 ($prePauseMeanAbs)",
+                remixedMeanAbs > prePauseMeanAbs * 2.2,
+            )
+
+            // Next handleBuffer() resumes seamlessly at exact frame W with blend=1.0.
+            val chunksBeforeResume = h.inner.writtenChunks.size
+            assertTrue(
+                h.sink.handleBuffer(
+                    slicePcm16Buffer(allPcm, fedFrames, 4_096),
+                    SourceSeparationAudioSink.framesToDurationUs(fedFrames.toLong(), 44_100),
+                    1,
+                ),
+            )
+            // 5 full 4096-frame blocks (20,480) minus 1,536-frame WOLA delay yields 18,944 wet frames.
+            h.waitForWetFrames(18_944)
+            assertTrue(
+                h.sink.handleBuffer(
+                    slicePcm16Buffer(allPcm, fedFrames + 4_096, 1_024),
+                    SourceSeparationAudioSink.framesToDurationUs((fedFrames + 4_096).toLong(), 44_100),
+                    1,
+                ),
+            )
+            val resumedChunks = h.inner.writtenChunks.subList(chunksBeforeResume, h.inner.writtenChunks.size)
+            assertTrue("Expected resumed chunks after W", resumedChunks.isNotEmpty())
+            assertEquals(
+                "First resumed chunk must start at exact PTS of W",
+                SourceSeparationAudioSink.framesToDurationUs(wBeforePause.toLong(), 44_100),
+                resumedChunks.first().first,
+            )
+        } finally {
+            h.shutdown()
+        }
+    }
+
+    @Test
+    fun pausedBlendCommitBeforeFirstPlayAndDragBackCancellation() {
+        val h = Harness(vocalScale = 0.25f, pausedEligible = true)
+        try {
+            val allPcm = makeSinePcm16Bytes(totalFrames = 40_960)
+            val rendererListener = object : AudioSink.Listener {
+                override fun onPositionDiscontinuity() = Unit
+                override fun onUnderrun(bufferSize: Int, bufferSizeMs: Long, elapsedSinceLastFeedMs: Long) = Unit
+                override fun onSkipSilenceEnabledChanged(skipSilenceEnabled: Boolean) = Unit
+            }
+            h.sink.setListener(rendererListener)
+            h.sink.configure(pcmConfig("paused-before-play"))
+            assertTrue(h.sink.handleBuffer(slicePcm16Buffer(allPcm, 0, 2_048), 0L, 1))
+            h.sink.pause()
+
+            h.trackBridge.onRefillTriggered = {
+                h.sink.flush()
+                h.sink.flush()
+                h.sink.flush()
+            }
+            h.sink.setSeparationEnabled(enabled = true, blend = 0.0f)
+            h.waitForSessionReady()
+            assertEquals(1, h.trackBridge.refillTriggers)
+
+            // Complete paused zero-offset refill at blend=0.0 while AudioTrack has NEVER played
+            // (inner.currentPositionUs remains CURRENT_POSITION_NOT_SET).
+            var fed = 0
+            for (block in 0 until 7) {
+                val buf = slicePcm16Buffer(allPcm, fed, 4_096)
+                val ptsUs = SourceSeparationAudioSink.framesToDurationUs(fed.toLong(), 44_100)
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+                while (!h.sink.handleBuffer(buf, ptsUs, 1)) {
+                    assertTrue(System.nanoTime() < deadline)
+                    Thread.sleep(5)
+                }
+                fed += 4_096
+            }
+            h.waitForWetFrames(23_000)
+            assertTrue(
+                h.sink.handleBuffer(
+                    slicePcm16Buffer(allPcm, fed, 1_024),
+                    SourceSeparationAudioSink.framesToDurationUs(fed.toLong(), 44_100),
+                    1,
+                ),
+            )
+            assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, h.sink.currentState)
+            val refilledFrames = (h.inner.writtenBytesTotal / 4L).toInt()
+            val refilledMeanAbs = meanAbsPcm16(concatChunksBytes(h.inner.writtenChunks))
+
+            // Commit 1.0 then drag back and commit 0.0 -> must cancel pending remix (zero flush on play!).
+            val flushesBefore = h.inner.flushCount
+            h.sink.setUserBlend(1.0f, isCommit = true)
+            h.sink.setUserBlend(0.0f, isCommit = true)
+            h.sink.play()
+            assertEquals("Drag-back to original blend must cancel redundant flush", flushesBefore, h.inner.flushCount)
+            h.sink.pause()
+
+            // Fresh paused refill, then commit 1.0 while !playedSinceInnerReset -> play() remixes full [0, W)!
+            h.sink.forceDisableImmediately()
+            h.sink.flush()
+            h.inner.writtenChunks.clear()
+            assertTrue(h.sink.handleBuffer(slicePcm16Buffer(allPcm, 0, 2_048), 0L, 1))
+            h.sink.pause()
+            h.lastReadyLatch = CountDownLatch(1)
+            h.sink.setSeparationEnabled(enabled = true, blend = 0.0f)
+            h.waitForSessionReady()
+
+            fed = 0
+            for (block in 0 until 7) {
+                val buf = slicePcm16Buffer(allPcm, fed, 4_096)
+                val ptsUs = SourceSeparationAudioSink.framesToDurationUs(fed.toLong(), 44_100)
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+                while (!h.sink.handleBuffer(buf, ptsUs, 1)) {
+                    assertTrue(System.nanoTime() < deadline)
+                    Thread.sleep(5)
+                }
+                fed += 4_096
+            }
+            h.waitForWetFrames(23_000)
+            assertTrue(
+                h.sink.handleBuffer(
+                    slicePcm16Buffer(allPcm, fed, 1_024),
+                    SourceSeparationAudioSink.framesToDurationUs(fed.toLong(), 44_100),
+                    1,
+                ),
+            )
+            assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, h.sink.currentState)
+            val refilledFrames2 = (h.inner.writtenBytesTotal / 4L).toInt()
+            assertEquals(AudioSink.CURRENT_POSITION_NOT_SET, h.inner.currentPositionUs)
+
+            val flushesBeforeRemix = h.inner.flushCount
+            val chunksBeforeRemix = h.inner.writtenChunks.size
+            h.sink.setUserBlend(1.0f, isCommit = true)
+            h.sink.play()
+
+            assertEquals(flushesBeforeRemix + 1, h.inner.flushCount)
+            val remixedChunks = h.inner.writtenChunks.subList(chunksBeforeRemix, h.inner.writtenChunks.size)
+            assertEquals(0L, remixedChunks.first().first)
+            val remixedBytes = concatChunksBytes(remixedChunks)
+            assertEquals(refilledFrames2 * 4, remixedBytes.size)
+            assertTrue(meanAbsPcm16(remixedBytes) > refilledMeanAbs * 2.2)
+            assertTrue(refilledFrames > 0)
+        } finally {
+            h.shutdown()
+        }
+    }
+
+    @Test
+    fun pausedManualDisableReplaysBitExactDryPreservingHotGraceAndPausedReenableRemixesInMemory() {
+        val h = Harness(vocalScale = 0.25f, pausedEligible = true)
+        try {
+            val allPcm = makeSinePcm16Bytes(totalFrames = 24_576)
+            h.sink.configure(pcmConfig("paused-disable-grace"))
+            h.sink.setSeparationEnabled(enabled = true, blend = 0.0f)
+            h.waitForSessionReady()
+            h.sink.play()
+            h.sink.flush()
+
+            var fed = 0
+            repeat(4) {
+                assertTrue(
+                    h.sink.handleBuffer(
+                        slicePcm16Buffer(allPcm, fed, 4_096),
+                        SourceSeparationAudioSink.framesToDurationUs(fed.toLong(), 44_100),
+                        1,
+                    ),
+                )
+                fed += 4_096
+                h.waitForWetFrames(maxOf(2_560, fed - 2_048))
+            }
+            assertTrue(
+                h.sink.handleBuffer(
+                    slicePcm16Buffer(allPcm, fed, 1_024),
+                    SourceSeparationAudioSink.framesToDurationUs(fed.toLong(), 44_100),
+                    1,
+                ),
+            )
+            assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, h.sink.currentState)
+            val w = (h.inner.writtenBytesTotal / 4L).toInt()
+            val wet0MeanAbs = meanAbsPcm16(concatChunksBytes(h.inner.writtenChunks))
+
+            val session = h.runtimeProvider.createdSessions.single()
+            val resetsBefore = session.resetCount.get()
+            val flushesBefore = h.inner.flushCount
+
+            // Pause at F_play = 4,096 and manually disable separation.
+            val fPlay1 = 4_096
+            h.sink.pause()
+            h.inner.currentPositionUs = SourceSeparationAudioSink.framesToDurationUs(fPlay1.toLong(), 44_100)
+            h.sink.setSeparationEnabled(enabled = false, blend = 0.0f)
+            assertEquals(SeparationSessionPhase.GRACE_UNITY, h.sink.currentPhase)
+            assertTrue(h.sink.isAudioOffloadBlocked)
+            assertEquals(flushesBefore, h.inner.flushCount)
+
+            val chunksBeforeDryReplay = h.inner.writtenChunks.size
+            h.sink.play()
+
+            // Verify single inner-only flush, bit-exact dry PCM [F_play, W), hot GRACE_UNITY & zero cache reset!
+            assertEquals(flushesBefore + 1, h.inner.flushCount)
+            assertEquals(0, h.trackBridge.refillTriggers)
+            assertEquals(SourceSeparationAudioSink.SinkState.GRACE_UNITY, h.sink.currentState)
+            assertTrue("Hot 15 s grace must stay active after paused manual disable", h.sink.isAudioOffloadBlocked)
+            assertFalse("Inference session must stay hot during GRACE_UNITY", session.closed.get())
+            assertEquals(resetsBefore, session.resetCount.get())
+
+            val dryReplayedBytes = concatChunksBytes(
+                h.inner.writtenChunks.subList(chunksBeforeDryReplay, h.inner.writtenChunks.size),
+            )
+            val expectedDryBytes = allPcm.copyOfRange(fPlay1 * 4, w * 4)
+            assertArrayEquals("Paused manual disable must replay bit-exact original dry PCM", expectedDryBytes, dryReplayedBytes)
+
+            // Pause again inside hot 15 s GRACE_UNITY at F_play = 6,144 and re-enable at blend = 1.0!
+            val fPlay2 = 6_144
+            h.sink.pause()
+            h.inner.currentPositionUs = SourceSeparationAudioSink.framesToDurationUs(fPlay2.toLong(), 44_100)
+            h.sink.setSeparationEnabled(enabled = true, blend = 1.0f)
+            assertEquals("Paused re-enable inside hot GRACE_UNITY must NOT trigger TrackSelector refill", 0, h.trackBridge.refillTriggers)
+
+            val chunksBeforeReenable = h.inner.writtenChunks.size
+            h.sink.play()
+
+            assertEquals(flushesBefore + 2, h.inner.flushCount)
+            assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, h.sink.currentState)
+            assertEquals(resetsBefore, session.resetCount.get())
+            val reenabledChunks = h.inner.writtenChunks.subList(chunksBeforeReenable, h.inner.writtenChunks.size)
+            assertEquals(SourceSeparationAudioSink.framesToDurationUs(fPlay2.toLong(), 44_100), reenabledChunks.first().first)
+            val reenabledBytes = concatChunksBytes(reenabledChunks)
+            assertEquals((w - fPlay2) * 4, reenabledBytes.size)
+            assertTrue(meanAbsPcm16(reenabledBytes) > wet0MeanAbs * 2.2)
+        } finally {
+            h.shutdown()
+        }
+    }
+
+    @Test
+    fun pausedForceDisableAndGraceExpiredReplayBitExactDryBeforeBypass() {
+        // Sub-case A: forceDisableImmediately() while paused in RUN_WET replays bit-exact dry PCM.
+        val h1 = Harness(vocalScale = 0.25f, pausedEligible = true)
+        try {
+            val allPcm = makeSinePcm16Bytes(totalFrames = 24_576)
+            h1.sink.configure(pcmConfig("paused-force-disable"))
+            h1.sink.setSeparationEnabled(enabled = true, blend = 0.0f)
+            h1.waitForSessionReady()
+            h1.sink.play()
+            h1.sink.flush()
+
+            var fed = 0
+            repeat(4) {
+                assertTrue(
+                    h1.sink.handleBuffer(
+                        slicePcm16Buffer(allPcm, fed, 4_096),
+                        SourceSeparationAudioSink.framesToDurationUs(fed.toLong(), 44_100),
+                        1,
+                    ),
+                )
+                fed += 4_096
+                h1.waitForWetFrames(maxOf(2_560, fed - 2_048))
+            }
+            assertTrue(
+                h1.sink.handleBuffer(
+                    slicePcm16Buffer(allPcm, fed, 1_024),
+                    SourceSeparationAudioSink.framesToDurationUs(fed.toLong(), 44_100),
+                    1,
+                ),
+            )
+            val w = (h1.inner.writtenBytesTotal / 4L).toInt()
+            val flushesBefore = h1.inner.flushCount
+
+            val fPlay = 4_096
+            h1.sink.pause()
+            h1.inner.currentPositionUs = SourceSeparationAudioSink.framesToDurationUs(fPlay.toLong(), 44_100)
+            h1.sink.forceDisableImmediately()
+            assertEquals(SeparationSessionPhase.IDLE, h1.sink.currentPhase)
+            assertFalse(h1.sink.isAudioOffloadBlocked)
+
+            val chunksBeforePlay = h1.inner.writtenChunks.size
+            h1.sink.play()
+
+            assertEquals(flushesBefore + 1, h1.inner.flushCount)
+            val dryReplayedBytes = concatChunksBytes(
+                h1.inner.writtenChunks.subList(chunksBeforePlay, h1.inner.writtenChunks.size),
+            )
+            assertArrayEquals(allPcm.copyOfRange(fPlay * 4, w * 4), dryReplayedBytes)
+            assertTrue(
+                "State must be BYPASS or DRAIN_TO_BYPASS after force disable",
+                h1.sink.currentState == SourceSeparationAudioSink.SinkState.BYPASS ||
+                    h1.sink.currentState == SourceSeparationAudioSink.SinkState.DRAIN_TO_BYPASS,
+            )
+
+            // Drain any remaining lead frames so sink finishes in BYPASS.
+            assertTrue(
+                h1.sink.handleBuffer(
+                    slicePcm16Buffer(allPcm, fed + 1_024, 1_024),
+                    SourceSeparationAudioSink.framesToDurationUs((fed + 1_024).toLong(), 44_100),
+                    1,
+                ),
+            )
+            assertEquals(SourceSeparationAudioSink.SinkState.BYPASS, h1.sink.currentState)
+        } finally {
+            h1.shutdown()
+        }
+
+        // Sub-case B: ManualDisable followed by 15 s grace expiry while paused replays bit-exact dry PCM.
+        val h2 = Harness(vocalScale = 0.25f, pausedEligible = true)
+        try {
+            val allPcm = makeSinePcm16Bytes(totalFrames = 24_576)
+            h2.sink.configure(pcmConfig("paused-grace-expired"))
+            h2.sink.setSeparationEnabled(enabled = true, blend = 0.0f)
+            h2.waitForSessionReady()
+            h2.sink.play()
+            h2.sink.flush()
+
+            var fed = 0
+            repeat(4) {
+                assertTrue(
+                    h2.sink.handleBuffer(
+                        slicePcm16Buffer(allPcm, fed, 4_096),
+                        SourceSeparationAudioSink.framesToDurationUs(fed.toLong(), 44_100),
+                        1,
+                    ),
+                )
+                fed += 4_096
+                h2.waitForWetFrames(maxOf(2_560, fed - 2_048))
+            }
+            assertTrue(
+                h2.sink.handleBuffer(
+                    slicePcm16Buffer(allPcm, fed, 1_024),
+                    SourceSeparationAudioSink.framesToDurationUs(fed.toLong(), 44_100),
+                    1,
+                ),
+            )
+            val w = (h2.inner.writtenBytesTotal / 4L).toInt()
+            val flushesBefore = h2.inner.flushCount
+
+            val fPlay = 4_096
+            h2.sink.pause()
+            h2.inner.currentPositionUs = SourceSeparationAudioSink.framesToDurationUs(fPlay.toLong(), 44_100)
+            h2.sink.setSeparationEnabled(enabled = false, blend = 0.0f)
+            h2.graceScheduler.fire()
+            assertEquals(SeparationSessionPhase.IDLE, h2.sink.currentPhase)
+            assertFalse(h2.sink.isAudioOffloadBlocked)
+
+            val chunksBeforePlay = h2.inner.writtenChunks.size
+            h2.sink.play()
+
+            assertEquals(flushesBefore + 1, h2.inner.flushCount)
+            val dryReplayedBytes = concatChunksBytes(
+                h2.inner.writtenChunks.subList(chunksBeforePlay, h2.inner.writtenChunks.size),
+            )
+            assertArrayEquals(allPcm.copyOfRange(fPlay * 4, w * 4), dryReplayedBytes)
+            assertTrue(
+                h2.sink.currentState == SourceSeparationAudioSink.SinkState.BYPASS ||
+                    h2.sink.currentState == SourceSeparationAudioSink.SinkState.DRAIN_TO_BYPASS,
+            )
+        } finally {
+            h2.shutdown()
+        }
+    }
+
+    @Test
+    fun pausedInnerRemixGuardsEncoderDelayGaplessBoundarySkipSilenceAndBackpressure() {
+        // Sub-case A: encoderDelay > 0 prepends exact zero-PCM trim prefix at ptsUs(F_play).
+        val hTrim = Harness(vocalScale = 0.25f)
+        try {
+            val allPcm = makeSinePcm16Bytes(totalFrames = 24_576)
+            hTrim.sink.configure(pcmConfig("encoder-delay-track", encoderDelay = 512))
+            hTrim.sink.setSeparationEnabled(enabled = true, blend = 0.0f)
+            hTrim.waitForSessionReady()
+            hTrim.sink.play()
+            hTrim.sink.flush()
+
+            var fed = 0
+            repeat(4) {
+                assertTrue(
+                    hTrim.sink.handleBuffer(
+                        slicePcm16Buffer(allPcm, fed, 4_096),
+                        SourceSeparationAudioSink.framesToDurationUs(fed.toLong(), 44_100),
+                        1,
+                    ),
+                )
+                fed += 4_096
+                hTrim.waitForWetFrames(maxOf(2_560, fed - 2_048))
+            }
+            assertTrue(
+                hTrim.sink.handleBuffer(
+                    slicePcm16Buffer(allPcm, fed, 1_024),
+                    SourceSeparationAudioSink.framesToDurationUs(fed.toLong(), 44_100),
+                    1,
+                ),
+            )
+            val w = (hTrim.inner.writtenBytesTotal / 4L).toInt()
+            val fPlay = 4_096
+            val fPlayPtsUs = SourceSeparationAudioSink.framesToDurationUs(fPlay.toLong(), 44_100)
+
+            hTrim.sink.pause()
+            hTrim.inner.currentPositionUs = fPlayPtsUs
+            hTrim.sink.setUserBlend(1.0f, isCommit = true)
+
+            val chunksBeforePlay = hTrim.inner.writtenChunks.size
+            hTrim.sink.play()
+
+            val postFlushChunks = hTrim.inner.writtenChunks.subList(chunksBeforePlay, hTrim.inner.writtenChunks.size)
+            assertTrue(postFlushChunks.size >= 2)
+            assertEquals("Trim prefix must carry ptsUs(F_play)", fPlayPtsUs, postFlushChunks[0].first)
+            assertEquals("Trim prefix must match exact encoderDelay bytes", 512 * 4, postFlushChunks[0].second.size)
+            assertArrayEquals(ByteArray(512 * 4), postFlushChunks[0].second)
+            assertEquals("First audio chunk after trim prefix must also carry ptsUs(F_play)", fPlayPtsUs, postFlushChunks[1].first)
+            val audioBytes = concatChunksBytes(postFlushChunks.drop(1))
+            assertEquals((w - fPlay) * 4, audioBytes.size)
+        } finally {
+            hTrim.shutdown()
+        }
+
+        // Sub-case B: skipSilenceEnabled skips paused inner remix safely without flushing.
+        val hSkip = Harness(vocalScale = 0.25f)
+        try {
+            val allPcm = makeSinePcm16Bytes(totalFrames = 24_576)
+            hSkip.sink.configure(pcmConfig("skip-silence-track"))
+            hSkip.sink.setSkipSilenceEnabled(true)
+            hSkip.sink.setSeparationEnabled(enabled = true, blend = 0.0f)
+            hSkip.waitForSessionReady()
+            hSkip.sink.play()
+            hSkip.sink.flush()
+
+            var fed = 0
+            repeat(4) {
+                assertTrue(
+                    hSkip.sink.handleBuffer(
+                        slicePcm16Buffer(allPcm, fed, 4_096),
+                        SourceSeparationAudioSink.framesToDurationUs(fed.toLong(), 44_100),
+                        1,
+                    ),
+                )
+                fed += 4_096
+                hSkip.waitForWetFrames(maxOf(2_560, fed - 2_048))
+            }
+            assertTrue(
+                hSkip.sink.handleBuffer(
+                    slicePcm16Buffer(allPcm, fed, 1_024),
+                    SourceSeparationAudioSink.framesToDurationUs(fed.toLong(), 44_100),
+                    1,
+                ),
+            )
+            val flushesBefore = hSkip.inner.flushCount
+            hSkip.sink.pause()
+            hSkip.inner.currentPositionUs = SourceSeparationAudioSink.framesToDurationUs(4_096L, 44_100)
+            hSkip.sink.setUserBlend(1.0f, isCommit = true)
+            hSkip.sink.play()
+            assertEquals("SkipSilence guard must prevent paused inner flush", flushesBefore, hSkip.inner.flushCount)
+        } finally {
+            hSkip.shutdown()
+        }
+
+        // Sub-case C: inner backpressure mid-remix preserves exact ByteBuffer reference and finishes [F_play, W).
+        val hBp = Harness(vocalScale = 0.25f)
+        try {
+            val allPcm = makeSinePcm16Bytes(totalFrames = 28_672)
+            hBp.sink.configure(pcmConfig("backpressure-remix"))
+            hBp.sink.setSeparationEnabled(enabled = true, blend = 0.0f)
+            hBp.waitForSessionReady()
+            hBp.sink.play()
+            hBp.sink.flush()
+
+            var fed = 0
+            repeat(4) {
+                assertTrue(
+                    hBp.sink.handleBuffer(
+                        slicePcm16Buffer(allPcm, fed, 4_096),
+                        SourceSeparationAudioSink.framesToDurationUs(fed.toLong(), 44_100),
+                        1,
+                    ),
+                )
+                fed += 4_096
+                hBp.waitForWetFrames(maxOf(2_560, fed - 2_048))
+            }
+            assertTrue(
+                hBp.sink.handleBuffer(
+                    slicePcm16Buffer(allPcm, fed, 1_024),
+                    SourceSeparationAudioSink.framesToDurationUs(fed.toLong(), 44_100),
+                    1,
+                ),
+            )
+            fed += 1_024
+            val w = (hBp.inner.writtenBytesTotal / 4L).toInt()
+            val fPlay = 2_048
+
+            hBp.sink.pause()
+            hBp.inner.currentPositionUs = SourceSeparationAudioSink.framesToDurationUs(fPlay.toLong(), 44_100)
+            hBp.sink.setUserBlend(1.0f, isCommit = true)
+
+            // Reject the very first remixed chunk during play(); FakeInnerAudioSink enforces `===` reference identity.
+            hBp.inner.rejectNextHandleBufferCount = 1
+            val chunksBeforePlay = hBp.inner.writtenChunks.size
+            hBp.sink.play()
+
+            assertNotNull("First rejected remix buffer must be retained", hBp.inner.lastRejectedBufferRef)
+            assertTrue("hasPendingData must remain true while remix is pending", hBp.sink.hasPendingData())
+
+            // Next handleBuffer retries exact same ByteBuffer, completes remaining [F_play, W), then writes W+.
+            assertTrue(
+                hBp.sink.handleBuffer(
+                    slicePcm16Buffer(allPcm, fed, 1_024),
+                    SourceSeparationAudioSink.framesToDurationUs(fed.toLong(), 44_100),
+                    1,
+                ),
+            )
+            assertEquals(null, hBp.inner.lastRejectedBufferRef)
+            val allPostFlushChunks = hBp.inner.writtenChunks.subList(chunksBeforePlay, hBp.inner.writtenChunks.size)
+            assertEquals(
+                SourceSeparationAudioSink.framesToDurationUs(fPlay.toLong(), 44_100),
+                allPostFlushChunks.first().first,
+            )
+            val totalWrittenFramesAfterFlush = allPostFlushChunks.sumOf { it.second.size } / 4
+            assertTrue(
+                "Must write at least full [F_play, W) = ${w - fPlay} frames, got $totalWrittenFramesAfterFlush",
+                totalWrittenFramesAfterFlush >= (w - fPlay),
+            )
+        } finally {
+            hBp.shutdown()
+        }
+
+        // Sub-case D: gapless boundary guard skips remix when hardware is still prior to the dispatched boundary.
+        val hGap = Harness(vocalScale = 0.25f)
+        try {
+            val allPcm = makeSinePcm16Bytes(totalFrames = 24_576)
+            hGap.sink.configure(pcmConfig("gap-A"))
+            hGap.sink.setSeparationEnabled(enabled = true, blend = 0.0f)
+            hGap.waitForSessionReady()
+            hGap.sink.play()
+            hGap.sink.flush()
+
+            assertTrue(hGap.sink.handleBuffer(slicePcm16Buffer(allPcm, 0, 4_096), 0L, 1))
+            hGap.waitForWetFrames(2_560)
+
+            // Queue same-format gapless transition to Track B at PTS 10,000,000 us.
+            hGap.sink.setOutputStreamOffsetUs(10_000_000L)
+            hGap.sink.handleDiscontinuity()
+            hGap.sink.configure(pcmConfig("gap-B"))
+
+            assertTrue(hGap.sink.handleBuffer(slicePcm16Buffer(allPcm, 4_096, 4_096), 10_000_000L, 1))
+            hGap.waitForWetFrames(6_656)
+            assertTrue(hGap.sink.handleBuffer(slicePcm16Buffer(allPcm, 8_192, 4_096), 10_092_879L, 1))
+            hGap.waitForWetFrames(10_752)
+            assertTrue(hGap.sink.handleBuffer(slicePcm16Buffer(allPcm, 12_288, 1_024), 10_185_758L, 1))
+
+            val flushesBefore = hGap.inner.flushCount
+            hGap.sink.pause()
+            // Hardware is still playing Track A (< 10,000,000 us anchor of Track B).
+            hGap.inner.currentPositionUs = 50_000L
+            hGap.sink.setUserBlend(1.0f, isCommit = true)
+            hGap.sink.play()
+            assertEquals("Gapless guard must skip flush when hardware precedes dispatched boundary", flushesBefore, hGap.inner.flushCount)
+        } finally {
+            hGap.shutdown()
         }
     }
 }

@@ -27,6 +27,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.ceil
+import kotlin.math.roundToLong
 
 /**
  * State and transient-event observer notified by [SourceSeparationAudioSink].
@@ -84,6 +85,11 @@ internal class SourceSeparationAudioSink(
     private enum class DrainTarget {
         BYPASS,
         BYPASS_UNSUPPORTED,
+    }
+
+    private enum class RemixSource {
+        WET_STEMS,
+        DRY_PCM,
     }
 
     private sealed interface ControlCommand {
@@ -155,6 +161,7 @@ internal class SourceSeparationAudioSink(
     private val graceActive = AtomicBoolean(false)
     private val sessionReadyVersion = AtomicLong(0L)
     private val pausedRefillPendingOnSessionReady = AtomicBoolean(false)
+    private val pendingPausedInnerRemix = AtomicBoolean(false)
     private val pendingRouteRecalibration = AtomicBoolean(false)
 
     @Volatile
@@ -181,12 +188,15 @@ internal class SourceSeparationAudioSink(
     @Volatile
     private var isPlaying: Boolean = false
     private var playbackSpeed: Float = 1.0f
+    private var skipSilenceEnabled: Boolean = false
+    private var playedSinceInnerReset: Boolean = false
     @Volatile
     private var drainTarget: DrainTarget = DrainTarget.BYPASS
 
     // Stream frame & PTS tracking.
     @Volatile
     private var activeGeneration: Long = 0L
+    @Volatile
     private var enginePreparedForGeneration: Boolean = false
     private var preparedSessionVersion: Long = -1L
     private var engineSubmittedCursor: Long = 0L
@@ -196,8 +206,13 @@ internal class SourceSeparationAudioSink(
     private var outputAnchorPtsUs: Long = DownstreamLatencyCalibrator.TIME_UNSET
     private var firstWrittenPtsUs: Long = DownstreamLatencyCalibrator.TIME_UNSET
     private var lastWrittenEndPtsUs: Long = DownstreamLatencyCalibrator.TIME_UNSET
+    private var lastDispatchedBoundaryFrame: Long = 0L
     @Volatile
     private var writtenFramesSinceReset: Long = 0L
+    @Volatile
+    private var lastInnerWrittenWasWet: Boolean = false
+    @Volatile
+    private var lastInnerWrittenGains: StemMixGains? = null
 
     // Preserved across inner.handleBuffer() == false retries for reference-identity compliance.
     private var bypassInnerPendingBuffer: ByteBuffer? = null
@@ -205,6 +220,17 @@ internal class SourceSeparationAudioSink(
     private var innerPendingPtsUs: Long = 0L
     private var innerPendingFrameCount: Int = 0
     private var innerPendingWasDry: Boolean = false
+    private var innerPendingIsRemix: Boolean = false
+    private var innerPendingRemixTrimFrames: Int = 0
+
+    // Active play()-time in-memory inner remix state (only remains active if inner backpressures).
+    private var remixActive: Boolean = false
+    private var remixSource: RemixSource = RemixSource.WET_STEMS
+    private var remixNextFrame: Long = 0L
+    private var remixTargetEndFrame: Long = 0L
+    private var remixPendingTrimPrefixFrames: Int = 0
+    private var remixTrimPtsUs: Long = 0L
+    private var trimZeroScratch: FloatArray = EMPTY_FLOATS
 
     // Ordered track-boundary events queued at inputCursor and executed at writeCursor.
     private val boundaryQueue = ArrayDeque<BoundaryEvent>()
@@ -262,6 +288,19 @@ internal class SourceSeparationAudioSink(
                 return
             }
 
+            val canRemixInMemoryOnPlay = !isPlaying &&
+                writtenFramesSinceReset > 0L &&
+                (currentState == SinkState.RUN_WET || currentState == SinkState.GRACE_UNITY) &&
+                enginePreparedForGeneration &&
+                workerExecutor.isSessionReady
+            if (canRemixInMemoryOnPlay) {
+                pausedRefillPendingOnSessionReady.set(false)
+                val needsRemix = !lastInnerWrittenWasWet || lastInnerWrittenGains != gains
+                pendingPausedInnerRemix.set(needsRemix)
+                publishPhase()
+                return
+            }
+
             val pausedEligibleNow = shouldTriggerPausedZeroOffsetRefillNow()
             pausedRefillPendingOnSessionReady.set(pausedEligibleNow)
             workerExecutor.ensureSessionStarted()
@@ -279,6 +318,7 @@ internal class SourceSeparationAudioSink(
             pausedRefillActive = false
             if (currentState == SinkState.BYPASS_UNSUPPORTED || currentState == SinkState.BYPASS) {
                 graceActive.set(false)
+                pendingPausedInnerRemix.set(false)
                 pendingControlCommand.set(ControlCommand.ForceDisable)
                 workerExecutor.releaseSessionNow()
                 if (currentState == SinkState.BYPASS_UNSUPPORTED) {
@@ -293,6 +333,11 @@ internal class SourceSeparationAudioSink(
                 onGracePeriodExpired()
             }
             if (!isPlaying) {
+                if (writtenFramesSinceReset > 0L && lastInnerWrittenWasWet) {
+                    // Schedule play()-time dry re-feed of unplayed AudioTrack frames while
+                    // preserving the hot 15 s GRACE_UNITY session and causal caches.
+                    pendingPausedInnerRemix.set(true)
+                }
                 currentPhase = SeparationSessionPhase.GRACE_UNITY
                 callbacks.onSessionPhaseChanged(
                     phase = SeparationSessionPhase.GRACE_UNITY,
@@ -302,9 +347,26 @@ internal class SourceSeparationAudioSink(
         }
     }
 
-    /** Updates the live target blend while separation is active. */
-    fun setUserBlend(blend: Float) {
-        userTargetGains = SourceSeparationMixCurve.gainsForBlend(blend)
+    /**
+     * Updates the live target blend while separation is active.
+     *
+     * When [isCommit] is `true` while paused with previously written wet frames in `inner`, arms
+     * a zero-rewarm in-memory stem re-mix on the next [play] call so playback resumes immediately
+     * at the committed ratio without resetting causal model caches.
+     */
+    fun setUserBlend(blend: Float, isCommit: Boolean = false) {
+        val gains = SourceSeparationMixCurve.gainsForBlend(blend)
+        userTargetGains = gains
+        if (isCommit && !isPlaying && desiredEnabled && writtenFramesSinceReset > 0L) {
+            val state = currentState
+            if (state == SinkState.RUN_WET ||
+                state == SinkState.PREFILL_WET ||
+                state == SinkState.GRACE_UNITY
+            ) {
+                val needsRemix = !lastInnerWrittenWasWet || lastInnerWrittenGains != gains
+                pendingPausedInnerRemix.set(needsRemix)
+            }
+        }
     }
 
     /**
@@ -319,9 +381,13 @@ internal class SourceSeparationAudioSink(
         pendingControlCommand.set(ControlCommand.ForceDisable)
         workerExecutor.releaseSessionNow()
         if (currentState == SinkState.BYPASS || currentState == SinkState.BYPASS_UNSUPPORTED) {
+            pendingPausedInnerRemix.set(false)
             currentUnsupportedReason = null
             transitionState(SinkState.BYPASS)
         } else if (!isPlaying) {
+            if (writtenFramesSinceReset > 0L && lastInnerWrittenWasWet) {
+                pendingPausedInnerRemix.set(true)
+            }
             currentPhase = SeparationSessionPhase.IDLE
             callbacks.onSessionPhaseChanged(
                 phase = SeparationSessionPhase.IDLE,
@@ -398,6 +464,9 @@ internal class SourceSeparationAudioSink(
             if (pendingControlCommand.compareAndSet(existing, ControlCommand.GraceExpired)) break
         }
         if (!isPlaying && currentState != SinkState.BYPASS) {
+            if (writtenFramesSinceReset > 0L && lastInnerWrittenWasWet) {
+                pendingPausedInnerRemix.set(true)
+            }
             // While paused, handleBuffer() is idle; immediately release offload lock on phase observers.
             currentPhase = SeparationSessionPhase.IDLE
             callbacks.onSessionPhaseChanged(
@@ -452,8 +521,11 @@ internal class SourceSeparationAudioSink(
         val pipelineHasPendingAudio =
             currentState != SinkState.BYPASS &&
                 currentState != SinkState.BYPASS_UNSUPPORTED &&
-                (dryRing.bufferedLeadFrames > 0 || innerPendingBuffer != null)
+                (remixActive || dryRing.bufferedLeadFrames > 0 || innerPendingBuffer != null)
         if (!pipelineHasPendingAudio) {
+            if (currentState != SinkState.BYPASS && currentState != SinkState.BYPASS_UNSUPPORTED) {
+                lastDispatchedBoundaryFrame = maxOf(lastDispatchedBoundaryFrame, dryRing.writeCursorFrames)
+            }
             super.setOutputStreamOffsetUs(outputStreamOffsetUs)
         } else {
             boundaryQueue.addLast(
@@ -463,6 +535,11 @@ internal class SourceSeparationAudioSink(
                 ),
             )
         }
+    }
+
+    override fun setSkipSilenceEnabled(skipSilenceEnabled: Boolean) {
+        this.skipSilenceEnabled = skipSilenceEnabled
+        super.setSkipSilenceEnabled(skipSilenceEnabled)
     }
 
     override fun setPlaybackParameters(playbackParameters: PlaybackParameters) {
@@ -488,7 +565,7 @@ internal class SourceSeparationAudioSink(
         val pipelineHasPendingAudio =
             currentState != SinkState.BYPASS &&
                 currentState != SinkState.BYPASS_UNSUPPORTED &&
-                (dryRing.bufferedLeadFrames > 0 || innerPendingBuffer != null)
+                (remixActive || dryRing.bufferedLeadFrames > 0 || innerPendingBuffer != null)
 
         if (!pipelineHasPendingAudio) {
             val isSamePeriod = prevEval != null && prevEval.periodUid == newEval.periodUid
@@ -574,10 +651,14 @@ internal class SourceSeparationAudioSink(
                 transitionState(SinkState.RUN_WET)
             }
         }
+        if (pendingPausedInnerRemix.getAndSet(false)) {
+            performPausedInnerRemixBeforePlay()
+        }
         if (playbackStateChanged) {
             callbacks.onPlaybackActiveChanged(isPlaying = true)
         }
         super.play()
+        playedSinceInnerReset = true
     }
 
     override fun pause() {
@@ -596,7 +677,8 @@ internal class SourceSeparationAudioSink(
             super.handleDiscontinuity()
             return
         }
-        if (dryRing.bufferedLeadFrames == 0 && innerPendingBuffer == null) {
+        if (!remixActive && dryRing.bufferedLeadFrames == 0 && innerPendingBuffer == null) {
+            lastDispatchedBoundaryFrame = maxOf(lastDispatchedBoundaryFrame, dryRing.writeCursorFrames)
             outputAnchorPtsUs = DownstreamLatencyCalibrator.TIME_UNSET
             super.handleDiscontinuity()
         } else {
@@ -741,6 +823,7 @@ internal class SourceSeparationAudioSink(
             }
             if (eosRequested &&
                 !eosForwardedToInner &&
+                !remixActive &&
                 innerPendingBuffer == null &&
                 dryRing.bufferedLeadFrames == 0
             ) {
@@ -758,6 +841,7 @@ internal class SourceSeparationAudioSink(
             return super.isEnded()
         }
         return eosForwardedToInner &&
+            !remixActive &&
             innerPendingBuffer == null &&
             dryRing.bufferedLeadFrames == 0 &&
             super.isEnded()
@@ -777,7 +861,8 @@ internal class SourceSeparationAudioSink(
         if (currentState == SinkState.BYPASS || currentState == SinkState.BYPASS_UNSUPPORTED) {
             return super.hasPendingData()
         }
-        return innerPendingBuffer != null ||
+        return remixActive ||
+            innerPendingBuffer != null ||
             dryRing.bufferedLeadFrames > 0 ||
             super.hasPendingData()
     }
@@ -1066,7 +1151,7 @@ internal class SourceSeparationAudioSink(
         lastThrottledWallMs = TIME_UNSET_MS
         workerExecutor.invalidateGeneration()
         enginePreparedForGeneration = false
-        if (dryRing.bufferedLeadFrames == 0 && innerPendingBuffer == null) {
+        if (!remixActive && dryRing.bufferedLeadFrames == 0 && innerPendingBuffer == null) {
             completeDrainToBypass()
         } else {
             transitionState(SinkState.DRAIN_TO_BYPASS)
@@ -1078,6 +1163,18 @@ internal class SourceSeparationAudioSink(
         boundaryQueue.clear()
         pendingDiscontinuityForNextInput = null
         dryRing.reset()
+        remixActive = false
+        remixNextFrame = 0L
+        remixTargetEndFrame = 0L
+        remixPendingTrimPrefixFrames = 0
+        innerPendingIsRemix = false
+        innerPendingRemixTrimFrames = 0
+        lastDispatchedBoundaryFrame = 0L
+        lastInnerWrittenWasWet = false
+        lastInnerWrittenGains = null
+        if (writtenFramesSinceReset > 0L) {
+            hasBufferedDryInInner = true
+        }
         outputAnchorFrame = 0L
         outputAnchorPtsUs = DownstreamLatencyCalibrator.TIME_UNSET
         firstWrittenPtsUs = DownstreamLatencyCalibrator.TIME_UNSET
@@ -1107,7 +1204,7 @@ internal class SourceSeparationAudioSink(
             }
             advanceStateTransitions(format)
             pumpDownstream(format)
-            if (innerPendingBuffer != null || dryRing.bufferedLeadFrames > 0) {
+            if (remixActive || innerPendingBuffer != null || dryRing.bufferedLeadFrames > 0) {
                 return false
             }
         }
@@ -1166,7 +1263,10 @@ internal class SourceSeparationAudioSink(
     }
 
     private fun prepareDryAndWetRingsForCurrentFormat(format: SeparationAudioFormat) {
-        dryRing.configure(format)
+        dryRing.configure(
+            format = format,
+            replayTailFrames = DryHistoryRingBuffer.defaultReplayTailFrames(format.sampleRateHz),
+        )
         val gen = workerExecutor.invalidateGeneration()
         activeGeneration = gen
         wetStemRingBuffer.configure(
@@ -1174,6 +1274,7 @@ internal class SourceSeparationAudioSink(
             capacityFrames = WetStemRingBuffer.defaultCapacityFrames(format.sampleRateHz),
             generation = gen,
             startFrame = 0L,
+            retainedTailFrames = WetStemRingBuffer.defaultRetainedTailFrames(format.sampleRateHz),
         )
         gainMixer.configure(
             format = format,
@@ -1358,14 +1459,42 @@ internal class SourceSeparationAudioSink(
                     recordInnerBufferFull()
                     return
                 }
-                onInnerChunkAccepted(
-                    frameCount = innerPendingFrameCount,
-                    ptsUs = innerPendingPtsUs,
-                    sampleRateHz = sr,
-                    wasDry = innerPendingWasDry,
-                )
-                innerPendingBuffer = null
-                innerPendingFrameCount = 0
+                if (innerPendingIsRemix) {
+                    if (innerPendingRemixTrimFrames > 0) {
+                        remixPendingTrimPrefixFrames =
+                            (remixPendingTrimPrefixFrames - innerPendingRemixTrimFrames).coerceAtLeast(0)
+                    } else {
+                        onRemixChunkAccepted(
+                            frameCount = innerPendingFrameCount,
+                            ptsUs = innerPendingPtsUs,
+                            sampleRateHz = sr,
+                            wasDry = innerPendingWasDry,
+                        )
+                    }
+                    innerPendingBuffer = null
+                    innerPendingFrameCount = 0
+                    innerPendingIsRemix = false
+                    innerPendingRemixTrimFrames = 0
+                    if (remixActive && remixPendingTrimPrefixFrames == 0 && remixNextFrame >= remixTargetEndFrame) {
+                        remixActive = false
+                    }
+                } else {
+                    onInnerChunkAccepted(
+                        frameCount = innerPendingFrameCount,
+                        ptsUs = innerPendingPtsUs,
+                        sampleRateHz = sr,
+                        wasDry = innerPendingWasDry,
+                    )
+                    innerPendingBuffer = null
+                    innerPendingFrameCount = 0
+                }
+            }
+
+            // 1.5. Finish any backpressured play()-time in-memory inner remix before resuming writeCursor W.
+            if (remixActive) {
+                if (!pumpRemixToInner(format)) {
+                    return
+                }
             }
 
             // 2. Execute any track-boundary events aligned to the current writeCursor.
@@ -1417,6 +1546,9 @@ internal class SourceSeparationAudioSink(
                     0
                 }
                 if (availWet <= 0) return
+                if (pausedRefillWrittenFrames == 0L) {
+                    gainMixer.snapToGains(userTargetGains)
+                }
                 val toWrite = clampFramesToNextBoundary(minOf(availWet, leadFrames, MAX_OUT_CHUNK_FRAMES))
                 if (toWrite <= 0) return
                 val accepted = writeWetChunkToInner(format, toWrite)
@@ -1508,6 +1640,255 @@ internal class SourceSeparationAudioSink(
         }
     }
 
+    /**
+     * Re-mixes unplayed frames `[F_play, W)` directly in memory and feeds them into a freshly
+     * flushed `inner` sink inside [play] (before `super.play()` starts hardware audio output).
+     *
+     * Why inner-only flush instead of TrackSelector re-selection: avoids re-decoding, avoids
+     * resetting `CausalStreamingSeparationEngine` recurrent caches (zero re-warming), preserves
+     * `audioSessionId`, and eliminates 150–500 ms of stale old-blend or disabled wet audio on resume.
+     */
+    private fun performPausedInnerRemixBeforePlay() {
+        val eval = activeEval ?: return
+        val format = eval.separationFormat ?: return
+        if (skipSilenceEnabled || eosForwardedToInner || pendingCrossFormatTransition != null) {
+            return
+        }
+        if (currentState == SinkState.BYPASS || currentState == SinkState.BYPASS_UNSUPPORTED) {
+            return
+        }
+
+        val w = dryRing.writeCursorFrames
+        if (w <= outputAnchorFrame) return
+
+        val innerPosUs = normalizedInnerPositionUs()
+        val fPlay: Long = when {
+            innerPosUs != DownstreamLatencyCalibrator.TIME_UNSET &&
+                outputAnchorPtsUs != DownstreamLatencyCalibrator.TIME_UNSET -> {
+                // If a gapless boundary was already dispatched and hardware is still playing audio
+                // prior to the new track's PTS anchor, do not flush across the boundary.
+                if (lastDispatchedBoundaryFrame > 0L && innerPosUs < outputAnchorPtsUs) {
+                    return
+                }
+                // Bail out if inner's reported clock is in a different domain beyond what was written.
+                if (lastWrittenEndPtsUs != DownstreamLatencyCalibrator.TIME_UNSET &&
+                    innerPosUs > lastWrittenEndPtsUs + MAX_INNER_POS_AHEAD_TOLERANCE_US
+                ) {
+                    return
+                }
+                val deltaUs = (innerPosUs - outputAnchorPtsUs).coerceAtLeast(0L)
+                outputAnchorFrame + durationUsToFrames(deltaUs, format.sampleRateHz)
+            }
+
+            !playedSinceInnerReset -> outputAnchorFrame
+            else -> return
+        }
+
+        val targetWet = desiredEnabled && eval.isSupported
+        val targetSource = if (targetWet) RemixSource.WET_STEMS else RemixSource.DRY_PCM
+
+        // If hardware already played all frames up to W, there is no stale audio to flush;
+        // snap gains immediately so frame W starts with the new ratio on the first sample.
+        if (fPlay >= w) {
+            gainMixer.snapToGains(
+                if (targetWet) userTargetGains else SourceSeparationMixCurve.UNITY_GAINS,
+            )
+            applyPendingControlCommands(inHandleBuffer = false)
+            return
+        }
+
+        // Never rewind across an already-dispatched gapless track boundary.
+        if (fPlay < lastDispatchedBoundaryFrame) {
+            return
+        }
+
+        val hasData = when (targetSource) {
+            RemixSource.WET_STEMS ->
+                enginePreparedForGeneration && wetStemRingBuffer.hasRetainedRange(activeGeneration, fPlay, w)
+
+            RemixSource.DRY_PCM ->
+                dryRing.hasRetainedRange(fPlay, w)
+        }
+        if (!hasData) {
+            return
+        }
+
+        // Compensate for DefaultAudioSink's TrimmingAudioProcessor re-arming encoderDelay on flush().
+        val rawEncoderDelay = eval.audioSinkConfig.format.encoderDelay
+        val trimPrefixFrames = if (rawEncoderDelay > 0 && rawEncoderDelay != Format.NO_VALUE) {
+            rawEncoderDelay
+        } else {
+            0
+        }
+        if (trimPrefixFrames > MAX_ENCODER_DELAY_COMPENSATION_FRAMES) {
+            return
+        }
+
+        // Flush only downstream DefaultAudioSink/AudioTrack while keeping causal engine & rings intact.
+        bypassInnerPendingBuffer = null
+        innerPendingBuffer = null
+        innerPendingFrameCount = 0
+        innerPendingIsRemix = false
+        innerPendingRemixTrimFrames = 0
+
+        super.flush()
+        playedSinceInnerReset = false
+        calibrator.onStreamReset()
+        lastThrottledWallMs = TIME_UNSET_MS
+
+        gainMixer.snapToGains(
+            if (targetSource == RemixSource.WET_STEMS) {
+                userTargetGains
+            } else {
+                SourceSeparationMixCurve.UNITY_GAINS
+            },
+        )
+
+        val startPtsUs = computeOutPtsUs(fPlay, format.sampleRateHz)
+        remixActive = true
+        remixSource = targetSource
+        remixNextFrame = fPlay
+        remixTargetEndFrame = w
+        remixPendingTrimPrefixFrames = trimPrefixFrames
+        remixTrimPtsUs = startPtsUs
+        firstWrittenPtsUs = startPtsUs
+        lastWrittenEndPtsUs = startPtsUs
+
+        pumpRemixToInner(format)
+
+        // Synchronize state machine (GRACE_UNITY / DRAIN_TO_BYPASS / BYPASS / RUN_WET) with remixed inner.
+        applyPendingControlCommands(inHandleBuffer = false)
+    }
+
+    private fun pumpRemixToInner(format: SeparationAudioFormat): Boolean {
+        val sr = format.sampleRateHz
+        val ch = format.channelCount
+
+        while (remixPendingTrimPrefixFrames > 0) {
+            val trimChunk = minOf(remixPendingTrimPrefixFrames, MAX_OUT_CHUNK_FRAMES)
+            val requiredFloats = trimChunk * ch
+            if (trimZeroScratch.size < requiredFloats) {
+                trimZeroScratch = FloatArray(requiredFloats)
+            }
+            val outBuf = prepareOutputByteBuffer(trimChunk * format.frameSizeBytes)
+            PcmFloatConverter.floatToPcm(
+                source = trimZeroScratch,
+                sourceOffset = 0,
+                dest = outBuf,
+                frameCount = trimChunk,
+                channelCount = ch,
+                encoding = format.encoding,
+            )
+            outBuf.flip()
+
+            innerPendingBuffer = outBuf
+            innerPendingPtsUs = remixTrimPtsUs
+            innerPendingFrameCount = 0
+            innerPendingWasDry = (remixSource == RemixSource.DRY_PCM)
+            innerPendingIsRemix = true
+            innerPendingRemixTrimFrames = trimChunk
+
+            val accepted = super.handleBuffer(outBuf, remixTrimPtsUs, 1)
+            if (!accepted) {
+                recordInnerBufferFull()
+                return false
+            }
+            remixPendingTrimPrefixFrames -= trimChunk
+            innerPendingBuffer = null
+            innerPendingIsRemix = false
+            innerPendingRemixTrimFrames = 0
+        }
+
+        while (remixNextFrame < remixTargetEndFrame) {
+            val remaining = (remixTargetEndFrame - remixNextFrame)
+                .coerceAtMost(MAX_OUT_CHUNK_FRAMES.toLong())
+                .toInt()
+            val ptsUs = computeOutPtsUs(remixNextFrame, sr)
+            val outBuf: ByteBuffer
+            val writtenFrames: Int
+            val wasDry: Boolean
+
+            if (remixSource == RemixSource.WET_STEMS) {
+                val requiredFloats = remaining * ch
+                if (wetVocalScratch.size < requiredFloats) {
+                    wetVocalScratch = FloatArray(requiredFloats)
+                    wetAccompScratch = FloatArray(requiredFloats)
+                }
+                val copied = wetStemRingBuffer.readStems(
+                    generation = activeGeneration,
+                    startFrame = remixNextFrame,
+                    maxFrames = remaining,
+                    outVocal = wetVocalScratch,
+                    outAccomp = wetAccompScratch,
+                    advanceReadCursor = false,
+                )
+                if (copied <= 0) {
+                    remixActive = false
+                    return true
+                }
+                outBuf = prepareOutputByteBuffer(copied * format.frameSizeBytes)
+                gainMixer.mixToPcm(
+                    vocalInterleaved = wetVocalScratch,
+                    accompInterleaved = wetAccompScratch,
+                    frameCount = copied,
+                    destPcm = outBuf,
+                )
+                outBuf.flip()
+                writtenFrames = copied
+                wasDry = false
+            } else {
+                outBuf = prepareOutputByteBuffer(remaining * format.frameSizeBytes)
+                val ok = dryRing.writeRangeToPcm(remixNextFrame, remaining, outBuf)
+                if (!ok) {
+                    remixActive = false
+                    return true
+                }
+                outBuf.flip()
+                writtenFrames = remaining
+                wasDry = true
+            }
+
+            innerPendingBuffer = outBuf
+            innerPendingPtsUs = ptsUs
+            innerPendingFrameCount = writtenFrames
+            innerPendingWasDry = wasDry
+            innerPendingIsRemix = true
+            innerPendingRemixTrimFrames = 0
+
+            val accepted = super.handleBuffer(outBuf, ptsUs, 1)
+            if (!accepted) {
+                recordInnerBufferFull()
+                return false
+            }
+            onRemixChunkAccepted(writtenFrames, ptsUs, sr, wasDry)
+            innerPendingBuffer = null
+            innerPendingFrameCount = 0
+            innerPendingIsRemix = false
+        }
+
+        remixActive = false
+        return true
+    }
+
+    private fun onRemixChunkAccepted(
+        frameCount: Int,
+        ptsUs: Long,
+        sampleRateHz: Int,
+        wasDry: Boolean,
+    ) {
+        remixNextFrame += frameCount.toLong()
+        if (wasDry) {
+            hasBufferedDryInInner = true
+            lastInnerWrittenWasWet = false
+            lastInnerWrittenGains = null
+        } else {
+            hasBufferedDryInInner = false
+            lastInnerWrittenWasWet = true
+            lastInnerWrittenGains = gainMixer.targetGains
+        }
+        lastWrittenEndPtsUs = ptsUs + framesToDurationUs(frameCount.toLong(), sampleRateHz)
+    }
+
     private fun completePausedRefill() {
         pausedRefillActive = false
         gainMixer.snapToGains(userTargetGains)
@@ -1592,10 +1973,14 @@ internal class SourceSeparationAudioSink(
         dryRing.advanceWriteCursorBy(frameCount)
         if (wasDry) {
             hasBufferedDryInInner = true
+            lastInnerWrittenWasWet = false
+            lastInnerWrittenGains = null
             // Release any wet frames behind W so producer ring stays clear during PRIME_DRY.
             wetStemRingBuffer.advanceReadCursorTo(activeGeneration, dryRing.writeCursorFrames)
         } else {
             hasBufferedDryInInner = false
+            lastInnerWrittenWasWet = true
+            lastInnerWrittenGains = gainMixer.targetGains
             lastWetUnderrunMarkedMs = clockMs()
             overloadTracker.recordHealthyOutput()
             if (pausedRefillActive) {
@@ -1607,12 +1992,17 @@ internal class SourceSeparationAudioSink(
         }
         lastWrittenEndPtsUs = ptsUs + framesToDurationUs(frameCount.toLong(), sampleRateHz)
         writtenFramesSinceReset += frameCount.toLong()
+        if (isPlaying) {
+            playedSinceInnerReset = true
+        }
     }
 
     private fun dispatchDueBoundaries() {
         val w = dryRing.writeCursorFrames
         while (boundaryQueue.isNotEmpty() && boundaryQueue.first().boundaryFrame <= w) {
-            when (val event = boundaryQueue.removeFirst()) {
+            val event = boundaryQueue.removeFirst()
+            lastDispatchedBoundaryFrame = maxOf(lastDispatchedBoundaryFrame, event.boundaryFrame)
+            when (event) {
                 is BoundaryEvent.OutputStreamOffset -> {
                     super.setOutputStreamOffsetUs(event.offsetUs)
                 }
@@ -1709,6 +2099,17 @@ internal class SourceSeparationAudioSink(
         innerPendingFrameCount = 0
         innerPendingPtsUs = 0L
         innerPendingWasDry = false
+        innerPendingIsRemix = false
+        innerPendingRemixTrimFrames = 0
+        remixActive = false
+        remixNextFrame = 0L
+        remixTargetEndFrame = 0L
+        remixPendingTrimPrefixFrames = 0
+        pendingPausedInnerRemix.set(false)
+        playedSinceInnerReset = false
+        lastDispatchedBoundaryFrame = 0L
+        lastInnerWrittenWasWet = false
+        lastInnerWrittenGains = null
         boundaryQueue.clear()
         pendingDiscontinuityForNextInput = null
         dryRing.reset()
@@ -1743,7 +2144,10 @@ internal class SourceSeparationAudioSink(
         if (!eval.isSupported) return false
         if (!isPausedRefillEligible()) return false
         // Require previously written audio in inner (non-IDLE / non-reset) so we only flush stale dry buffer.
-        return writtenFramesSinceReset > 0L && (hasBufferedDryInInner || currentState == SinkState.GRACE_UNITY)
+        if (writtenFramesSinceReset <= 0L) return false
+        if (hasBufferedDryInInner) return true
+        // In GRACE_UNITY with an unprepared engine (e.g., post-seek PRIME_DRY), fall back to TrackSelector refill.
+        return currentState == SinkState.GRACE_UNITY && (!enginePreparedForGeneration || !workerExecutor.isSessionReady)
     }
 
     private fun armPausedZeroOffsetRefillAndTrigger() {
@@ -1958,6 +2362,8 @@ internal class SourceSeparationAudioSink(
         const val DEFAULT_PAUSED_REFILL_TARGET_US: Long = 500_000L
         private const val TARGET_LEAD_AT_44K_FRAMES: Int = CausalBand5ModelContract.BLOCK_SAMPLES * 2 // 8,192
         private const val MAX_OUT_CHUNK_FRAMES: Int = 2_048
+        private const val MAX_ENCODER_DELAY_COMPENSATION_FRAMES: Int = 8_192
+        private const val MAX_INNER_POS_AHEAD_TOLERANCE_US: Long = 50_000L
         private const val TIME_UNSET_MS: Long = Long.MIN_VALUE
         private const val UNDERRUN_THROTTLE_ATTRIBUTION_WINDOW_MS: Long = 1_000L
         private val EMPTY_FLOATS = FloatArray(0)
@@ -2000,6 +2406,11 @@ internal class SourceSeparationAudioSink(
         internal fun framesToDurationUs(frames: Long, sampleRateHz: Int): Long {
             if (frames <= 0L || sampleRateHz <= 0) return 0L
             return (frames * 1_000_000L) / sampleRateHz.toLong()
+        }
+
+        internal fun durationUsToFrames(durationUs: Long, sampleRateHz: Int): Long {
+            if (durationUs <= 0L || sampleRateHz <= 0) return 0L
+            return ((durationUs.toDouble() * sampleRateHz.toDouble()) / 1_000_000.0).roundToLong()
         }
     }
 }

@@ -49,16 +49,22 @@ internal class DryHistoryRingBuffer {
     /**
      * Configures (or reconfigures) the ring for [format], reusing existing backing storage whenever
      * its float capacity is already sufficient.
+     *
+     * [historyFrames] controls how many frames `copyHistoryEndingAt()` copies for causal priming,
+     * while [replayTailFrames] can reserve additional consumed-frame retention behind `writeCursor`
+     * so paused disable transitions can re-feed unplayed downstream frames as bit-exact dry PCM.
      */
     fun configure(
         format: SeparationAudioFormat,
         leadCapacityFrames: Int = defaultLeadCapacityFrames(format.sampleRateHz),
         historyFrames: Int = defaultHistoryFrames(format.sampleRateHz),
+        replayTailFrames: Int = 0,
     ) {
         require(leadCapacityFrames > 0) { "leadCapacityFrames must be > 0, got $leadCapacityFrames" }
         require(historyFrames >= 0) { "historyFrames must be >= 0, got $historyFrames" }
+        require(replayTailFrames >= 0) { "replayTailFrames must be >= 0, got $replayTailFrames" }
 
-        val totalCapFrames = leadCapacityFrames + historyFrames
+        val totalCapFrames = leadCapacityFrames + maxOf(historyFrames, replayTailFrames)
         val requiredFloats = Math.multiplyExact(totalCapFrames, format.channelCount)
         if (storage.size < requiredFloats) {
             storage = FloatArray(requiredFloats)
@@ -68,6 +74,12 @@ internal class DryHistoryRingBuffer {
         this.historyFrames = historyFrames
         this.capacityFrames = totalCapFrames
         reset()
+    }
+
+    /** Returns `true` when the entire half-open range `[startFrame, endFrameExclusive)` is retained. */
+    fun hasRetainedRange(startFrame: Long, endFrameExclusive: Long): Boolean {
+        if (activeFormat == null || startFrame > endFrameExclusive) return false
+        return startFrame >= oldestRetainedFrame && endFrameExclusive <= totalWrittenFrames
     }
 
     /** Clears logical cursors without reallocating the backing buffer. */
@@ -276,12 +288,19 @@ internal class DryHistoryRingBuffer {
     companion object {
         private const val DEFAULT_LEAD_WINDOW_MS = 600L
         private const val MIN_LEAD_CAPACITY_FRAMES = 8_192
+        private const val DEFAULT_REPLAY_TAIL_WINDOW_MS = 1_000L
+        private const val MIN_REPLAY_TAIL_FRAMES = 44_100
         private const val RESAMPLER_HISTORY_MARGIN_FRAMES = 128
         private val EMPTY_FLOATS = FloatArray(0)
 
         fun defaultLeadCapacityFrames(sampleRateHz: Int): Int {
             val scaled = ((sampleRateHz.toLong() * DEFAULT_LEAD_WINDOW_MS) / 1_000L).toInt()
             return maxOf(MIN_LEAD_CAPACITY_FRAMES, scaled)
+        }
+
+        fun defaultReplayTailFrames(sampleRateHz: Int): Int {
+            val scaled = ((sampleRateHz.toLong() * DEFAULT_REPLAY_TAIL_WINDOW_MS) / 1_000L).toInt()
+            return maxOf(MIN_REPLAY_TAIL_FRAMES, scaled)
         }
 
         fun defaultHistoryFrames(sampleRateHz: Int): Int {
