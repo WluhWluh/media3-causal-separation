@@ -247,6 +247,7 @@ class SourceSeparationAudioSinkTest {
         val runCount = AtomicInteger(0)
 
         override fun configurePairCount(pairCount: Int) = Unit
+        override fun ensurePairCapacity(minPairCount: Int) = Unit
         override fun runPair(
             pairIndex: Int,
             packedInput: FloatArray,
@@ -310,11 +311,12 @@ class SourceSeparationAudioSinkTest {
             mediaCodecHasPcmDecoder = { false },
         ),
         var pausedEligible: Boolean = false,
+        @Volatile var overloadSuppressed: Boolean = false,
     ) {
         val inner = FakeInnerAudioSink()
         val trackBridge = FakeTrackBridge()
         val wetRing = WetStemRingBuffer()
-        val overloadTracker = SeparationOverloadTracker()
+        val overloadTracker = SeparationOverloadTracker(isOverloadSuppressed = { overloadSuppressed })
         val calibrator = DownstreamLatencyCalibrator()
         val graceScheduler = FakeGraceScheduler()
         val clockMs = AtomicLong(1_000L)
@@ -325,7 +327,9 @@ class SourceSeparationAudioSinkTest {
         val stemsProducedCount = AtomicInteger(0)
         val unsupportedEvents = CopyOnWriteArrayList<Pair<SeparationUnsupportedReason, UnsupportedNoticeTrigger>>()
         val overloadEvents = CopyOnWriteArrayList<Int>()
+        val overlapContentionCount = AtomicInteger(0)
         val phaseHistory = CopyOnWriteArrayList<SeparationSessionPhase>()
+        val phaseAndBlockHistory = CopyOnWriteArrayList<Pair<SeparationSessionPhase, Boolean>>()
 
         val runtimeProvider = FakeRuntimeProvider {
             createSessionHook?.invoke() ?: Result.success(FakeInferenceSession(sessionRunHook, vocalScale))
@@ -333,9 +337,14 @@ class SourceSeparationAudioSinkTest {
 
         private var sinkRef: SourceSeparationAudioSink? = null
         val sink: SourceSeparationAudioSink
-        val executor: SeparationWorkerExecutor = SeparationWorkerExecutor(
+        private val workerPool = SeparationWorkerPool(
             runtimeProvider = runtimeProvider,
             modelRepository = FakeModelRepo(),
+            graceTimerScheduler = graceScheduler,
+            nanoTimeProvider = fakeClockNs::get,
+            threadPrioritySetter = {},
+        )
+        val executor: SeparationWorkerPool.StreamHandle = workerPool.registerStream(
             wetStemRingBuffer = wetRing,
             overloadTracker = overloadTracker,
             listener = object : SeparationWorkerListener {
@@ -362,9 +371,6 @@ class SourceSeparationAudioSinkTest {
                     sinkRef?.forceDisableImmediately()
                 }
             },
-            graceTimerScheduler = graceScheduler,
-            nanoTimeProvider = fakeClockNs::get,
-            threadPrioritySetter = {},
         )
 
         init {
@@ -379,6 +385,7 @@ class SourceSeparationAudioSinkTest {
                 callbacks = object : SeparationSinkCallbacks {
                     override fun onSessionPhaseChanged(phase: SeparationSessionPhase, isAudioOffloadBlocked: Boolean) {
                         phaseHistory.add(phase)
+                        phaseAndBlockHistory.add(phase to isAudioOffloadBlocked)
                     }
 
                     override fun onUnsupportedTrackBypassed(
@@ -395,8 +402,13 @@ class SourceSeparationAudioSinkTest {
                     ) {
                         overloadEvents.add(consecutiveCount)
                     }
+
+                    override fun onOverlapContention() {
+                        overlapContentionCount.incrementAndGet()
+                    }
                 },
                 isPausedRefillEligible = { pausedEligible },
+                isOverloadAutoDisableSuppressed = { overloadSuppressed },
                 clockMs = clockMs::get,
             )
             sinkRef = sink
@@ -418,6 +430,7 @@ class SourceSeparationAudioSinkTest {
 
         fun shutdown() {
             sink.release()
+            workerPool.shutdownBlocking()
         }
     }
 
@@ -1785,6 +1798,238 @@ class SourceSeparationAudioSinkTest {
             assertEquals("Gapless guard must skip flush when hardware precedes dispatched boundary", flushesBefore, hGap.inner.flushCount)
         } finally {
             hGap.shutdown()
+        }
+    }
+
+    @Test
+    fun pauseResumeWithoutFlushBypassesThrottleUntilInnerAdvancesAndResetsTierOnFormatChange() {
+        val h = Harness()
+        try {
+            h.sink.configure(pcmConfig("resume-track", sampleRateHz = 44_100, channelCount = 2))
+            h.sink.setSeparationEnabled(enabled = true, blend = 0.25f)
+            h.waitForSessionReady()
+            h.sink.play()
+            h.sink.flush()
+
+            var fedFrames = 0L
+            fun feedAndWaitBlock() {
+                val ptsUs = SourceSeparationAudioSink.framesToDurationUs(fedFrames, 44_100)
+                assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), ptsUs, 1))
+                fedFrames += 4_096L
+                val completeBlocks = (fedFrames / 4_096L).toInt()
+                h.waitForWetFrames(completeBlocks * 4_096 - 1_536)
+            }
+
+            // Enter RUN_WET and feed enough audio (> 1.0 s replay tail) to simulate a large queued buffer.
+            repeat(18) { feedAndWaitBlock() }
+            assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, h.sink.currentState)
+
+            // Lock calibrator with 4 full-buffer rejections spanning >= 600 ms.
+            // Each handleBuffer calls pumpDownstream twice; rejecting once fires recordInnerBufferFull()
+            // on the first pass and lets the retry succeed on the second pass.
+            repeat(4) {
+                h.clockMs.addAndGet(200L)
+                val writtenFrames = h.inner.writtenBytesTotal / 4L
+                val writtenEndUs = SourceSeparationAudioSink.framesToDurationUs(writtenFrames, 44_100)
+                h.inner.currentPositionUs = (writtenEndUs - 600_000L).coerceAtLeast(500_000L)
+                h.inner.rejectNextHandleBufferCount = 1
+                feedAndWaitBlock()
+                h.inner.rejectNextHandleBufferCount = 0
+            }
+            assertTrue(h.calibrator.isCalibrated)
+            val lockedDownstreamUs = h.calibrator.calibratedDownstreamWallUs
+            assertEquals(40_000L, h.sink.getAudioTrackBufferSizeUs())
+
+            // Pause with inner position > 1.0 s behind writeCursor so paused remix bails out without flushing,
+            // then disable separation (GRACE_UNITY) and resume — matching the Android 12+ RESUMING deadlock.
+            h.inner.currentPositionUs = 100_000L
+            h.sink.pause()
+            h.sink.setSeparationEnabled(enabled = false, blend = 0.25f)
+            val flushesBefore = h.inner.flushCount
+            val bytesBeforeResume = h.inner.writtenBytesTotal
+            h.sink.play()
+            assertEquals("Paused disable beyond replay tail must skip flush", flushesBefore, h.inner.flushCount)
+            assertEquals(
+                "Post-resume advance latch must request fast 20 ms wakeup cadence",
+                20_000L,
+                h.sink.getAudioTrackBufferSizeUs(),
+            )
+
+            // Even with inner position frozen far behind writeCursor, writes must bypass throttling.
+            feedAndWaitBlock()
+            assertEquals(SourceSeparationAudioSink.SinkState.GRACE_UNITY, h.sink.currentState)
+            assertTrue(
+                "Writes must bypass steady throttling while RESUMING innerPosUs is frozen",
+                h.inner.writtenBytesTotal > bytesBeforeResume,
+            )
+
+            // A full-buffer rejection while still frozen must not inflate calibratedDownstreamWallUs.
+            h.inner.rejectNextHandleBufferCount = 2
+            feedAndWaitBlock()
+            assertNotNull("Expected inner rejection while frozen to exercise recordInnerBufferFull()", h.inner.lastRejectedBufferRef)
+            assertEquals(lockedDownstreamUs, h.calibrator.calibratedDownstreamWallUs)
+            h.inner.rejectNextHandleBufferCount = 0
+
+            // Minor jitter (+25 ms < 100 ms) must keep throttling bypassed.
+            h.inner.currentPositionUs = 125_000L
+            val bytesBeforeJitterWrite = h.inner.writtenBytesTotal
+            feedAndWaitBlock()
+            assertTrue(h.inner.writtenBytesTotal > bytesBeforeJitterWrite)
+            assertEquals(20_000L, h.sink.getAudioTrackBufferSizeUs())
+
+            // Once innerPosUs advances >= 100 ms past the resume anchor, normal throttling resumes.
+            h.inner.currentPositionUs = 250_000L
+            val bytesAfterResumeConfirmed = h.inner.writtenBytesTotal
+            h.sink.handleBuffer(
+                makePcm16Buffer(1_024),
+                SourceSeparationAudioSink.framesToDurationUs(fedFrames, 44_100),
+                1,
+            )
+            fedFrames += 1_024L
+            assertEquals(
+                "Steady-state throttling must resume once innerPosUs has advanced past the margin",
+                bytesAfterResumeConfirmed,
+                h.inner.writtenBytesTotal,
+            )
+            assertEquals(40_000L, h.sink.getAudioTrackBufferSizeUs())
+
+            // Escalate tier to UNTHROTTLED on a 48 kHz 5.1 format: same-format configure preserves it,
+            // while switching back to 44.1 kHz stereo resets tier and underrun count.
+            h.sink.setSeparationEnabled(enabled = true, blend = 0.25f)
+            h.sink.flush()
+            h.sink.configure(pcmConfig("track-51", sampleRateHz = 48_000, channelCount = 6))
+            repeat(3) { h.calibrator.onUnderrun() }
+            assertEquals(DownstreamLatencyCalibrator.ThrottleTier.UNTHROTTLED, h.calibrator.throttleTier)
+
+            h.sink.flush()
+            h.sink.configure(pcmConfig("track-51-seek", sampleRateHz = 48_000, channelCount = 6))
+            assertEquals(DownstreamLatencyCalibrator.ThrottleTier.UNTHROTTLED, h.calibrator.throttleTier)
+
+            h.sink.flush()
+            h.sink.configure(pcmConfig("track-stereo", sampleRateHz = 44_100, channelCount = 2))
+            assertEquals(DownstreamLatencyCalibrator.ThrottleTier.NORMAL_150MS, h.calibrator.throttleTier)
+            assertEquals(0, h.calibrator.underrunCount)
+        } finally {
+            h.shutdown()
+        }
+    }
+
+    @Test
+    fun idleBypassDisableAndPauseAfterGraceExpiryPublishOffloadLockRelease() {
+        // Sub-case A: idle BYPASS sink (e.g. standby secondary deck) that never receives handleBuffer().
+        val hIdle = Harness()
+        try {
+            hIdle.sink.setSeparationEnabled(enabled = true, blend = 0.0f)
+            assertEquals(
+                SeparationSessionPhase.IDLE to true,
+                hIdle.phaseAndBlockHistory.lastOrNull(),
+            )
+            hIdle.sink.setSeparationEnabled(enabled = false, blend = 0.0f)
+            assertEquals(
+                "Disabling an idle BYPASS sink must publish isAudioOffloadBlocked=false immediately",
+                SeparationSessionPhase.IDLE to false,
+                hIdle.phaseAndBlockHistory.lastOrNull(),
+            )
+            assertFalse(hIdle.sink.isAudioOffloadBlocked)
+        } finally {
+            hIdle.shutdown()
+        }
+
+        // Sub-case B: grace timer expires while isPlaying=true, then pause() runs before handleBuffer().
+        val hRace = Harness()
+        try {
+            hRace.sink.configure(pcmConfig("pause-race"))
+            hRace.sink.setSeparationEnabled(enabled = true, blend = 0.0f)
+            hRace.waitForSessionReady()
+            hRace.sink.play()
+            hRace.sink.flush()
+
+            assertTrue(hRace.sink.handleBuffer(makePcm16Buffer(4_096), 0L, 1))
+            hRace.waitForWetFrames(2_560)
+            assertTrue(hRace.sink.handleBuffer(makePcm16Buffer(2_048), 92_879L, 1))
+            assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, hRace.sink.currentState)
+
+            // Disable while playing, enter GRACE_UNITY, then expire grace without another handleBuffer().
+            hRace.sink.setSeparationEnabled(enabled = false, blend = 0.0f)
+            assertTrue(hRace.sink.handleBuffer(makePcm16Buffer(4_096), 139_318L, 1))
+            assertEquals(SourceSeparationAudioSink.SinkState.GRACE_UNITY, hRace.sink.currentState)
+            assertEquals(SeparationSessionPhase.GRACE_UNITY to true, hRace.phaseAndBlockHistory.lastOrNull())
+
+            hRace.graceScheduler.fire()
+            // Still playing and no handleBuffer() yet; pausing before the next tick must publish release.
+            hRace.sink.pause()
+            assertEquals(
+                "pause() must publish queued GraceExpired release so offload lock cannot strand",
+                SeparationSessionPhase.IDLE to false,
+                hRace.phaseAndBlockHistory.lastOrNull(),
+            )
+            assertFalse(hRace.sink.isAudioOffloadBlocked)
+        } finally {
+            hRace.shutdown()
+        }
+    }
+
+    @Test
+    fun suppressedWetStarvationFallsBackToDryWithoutDisablingAndResumesWet() {
+        val stallNextRun = java.util.concurrent.atomic.AtomicBoolean(false)
+        val releaseWorker = CountDownLatch(1)
+        val h = Harness(
+            sessionRunHook = {
+                if (stallNextRun.get()) {
+                    releaseWorker.await(3, TimeUnit.SECONDS)
+                }
+            },
+            overloadSuppressed = true,
+        )
+        try {
+            h.sink.configure(pcmConfig("overlap-dry-fallback"))
+            h.sink.setSeparationEnabled(enabled = true, blend = 0.0f)
+            h.waitForSessionReady()
+            h.sink.play()
+            h.sink.flush()
+
+            // Enter steady-state RUN_WET with initial wet frames.
+            assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), 0L, 1))
+            h.waitForWetFrames(2_560)
+            assertTrue(h.sink.handleBuffer(makePcm16Buffer(2_048), 92_879L, 1))
+            assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, h.sink.currentState)
+
+            // Stall the worker and push extra input so availWet drops to 0 with abundant dry lead.
+            stallNextRun.set(true)
+            var pts = 139_318L
+            repeat(3) {
+                assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), pts, 1))
+                pts += 92_880L
+            }
+            val bytesBeforeFallback = h.inner.writtenBytesTotal
+
+            // First starvation observation arms the wait timer; past 100 ms must drop to PRIME_DRY
+            // and emit dry PCM without disabling separation or releasing the inference session.
+            h.clockMs.addAndGet(150L)
+            assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), pts, 1))
+            pts += 92_880L
+            assertEquals(SourceSeparationAudioSink.SinkState.PRIME_DRY, h.sink.currentState)
+            assertTrue("PRIME_DRY fallback must write dry PCM instead of stalling AudioTrack", h.inner.writtenBytesTotal > bytesBeforeFallback)
+            assertTrue("Overlap contention callback must fire", h.overlapContentionCount.get() >= 1)
+            assertTrue("Suppressed starvation must not trigger OverloadAutoDisabled", h.overloadEvents.isEmpty())
+            assertTrue("Sink must remain armed during temporary dry fallback", h.sink.isAudioOffloadBlocked)
+            assertTrue("Shared worker session must stay ready during temporary dry fallback", h.executor.isSessionReady)
+
+            // Release the worker: once wet frames overtake writeCursor, sink resumes RUN_WET automatically.
+            stallNextRun.set(false)
+            releaseWorker.countDown()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (System.nanoTime() < deadline && h.sink.currentState != SourceSeparationAudioSink.SinkState.RUN_WET) {
+                h.sink.handleBuffer(makePcm16Buffer(1_024), pts, 1)
+                pts += 23_220L
+                Thread.sleep(10)
+            }
+            assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, h.sink.currentState)
+            assertTrue(h.overloadEvents.isEmpty())
+        } finally {
+            stallNextRun.set(false)
+            releaseWorker.countDown()
+            h.shutdown()
         }
     }
 }

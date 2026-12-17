@@ -3,6 +3,7 @@ package io.github.wluhwluh.separation.core.runtime
 internal interface BsTfcTdfNativeBridge {
     fun create(modelPath: String, numThreads: Int): Long
     fun configurePairCount(handle: Long, pairCount: Int)
+    fun ensurePairCapacity(handle: Long, minPairCount: Int)
     fun runPair(
         handle: Long,
         pairIndex: Int,
@@ -48,6 +49,9 @@ internal object BsTfcTdfNativeSessionJni {
     external fun nativeConfigurePairCount(handle: Long, pairCount: Int)
 
     @JvmStatic
+    external fun nativeEnsurePairCapacity(handle: Long, minPairCount: Int)
+
+    @JvmStatic
     external fun nativeRunPair(
         handle: Long,
         pairIndex: Int,
@@ -77,6 +81,10 @@ internal object DefaultBsTfcTdfNativeBridge : BsTfcTdfNativeBridge {
 
     override fun configurePairCount(handle: Long, pairCount: Int) {
         BsTfcTdfNativeSessionJni.nativeConfigurePairCount(handle, pairCount)
+    }
+
+    override fun ensurePairCapacity(handle: Long, minPairCount: Int) {
+        BsTfcTdfNativeSessionJni.nativeEnsurePairCapacity(handle, minPairCount)
     }
 
     override fun runPair(

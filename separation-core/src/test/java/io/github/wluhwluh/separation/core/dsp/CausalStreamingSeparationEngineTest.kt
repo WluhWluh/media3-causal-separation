@@ -56,6 +56,12 @@ class CausalStreamingSeparationEngineTest {
             configurePairCountHistory.add(pairCount)
         }
 
+        override fun ensurePairCapacity(minPairCount: Int) {
+            if (minPairCount > activePairCount) {
+                activePairCount = minPairCount
+            }
+        }
+
         override fun runPair(
             pairIndex: Int,
             packedInput: FloatArray,

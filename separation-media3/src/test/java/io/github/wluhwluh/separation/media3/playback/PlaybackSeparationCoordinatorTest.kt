@@ -21,6 +21,7 @@ import io.github.wluhwluh.separation.core.model.HashMatchStatus
 import io.github.wluhwluh.separation.core.model.LocalModelState
 import io.github.wluhwluh.separation.core.model.ModelTransferState
 import io.github.wluhwluh.separation.core.model.PinnedReleaseModelSpec
+import io.github.wluhwluh.separation.media3.model.SeparationExternalBlockReason
 import io.github.wluhwluh.separation.media3.model.SeparationPlaybackEvent
 import io.github.wluhwluh.separation.media3.model.SeparationSessionPhase
 import io.github.wluhwluh.separation.media3.model.SeparationUnsupportedReason
@@ -188,6 +189,7 @@ class PlaybackSeparationCoordinatorTest {
         val closed = AtomicBoolean(false)
 
         override fun configurePairCount(pairCount: Int) = Unit
+        override fun ensurePairCapacity(minPairCount: Int) = Unit
         override fun runPair(
             pairIndex: Int,
             packedInput: FloatArray,
@@ -297,7 +299,7 @@ class PlaybackSeparationCoordinatorTest {
             clockMs = clockMs::get,
             nanoTimeProvider = nanoClock::get,
             threadPrioritySetter = {},
-            graceReleaseDelayMs = SeparationWorkerExecutor.DEFAULT_GRACE_RELEASE_DELAY_MS,
+            graceReleaseDelayMs = SeparationWorkerPool.DEFAULT_GRACE_RELEASE_DELAY_MS,
             prefillMaxMs = SourceSeparationAudioSink.DEFAULT_PREFILL_MAX_MS,
             absorbLeadWaitMaxMs = SourceSeparationAudioSink.DEFAULT_ABSORB_LEAD_WAIT_MAX_MS,
             eosHardTimeoutMs = SourceSeparationAudioSink.DEFAULT_EOS_HARD_TIMEOUT_MS,
@@ -374,7 +376,8 @@ class PlaybackSeparationCoordinatorTest {
         val coordinator = createCoordinator(fakeRuntime, schedulers)
         try {
             coordinator.restoreSavedBlend(0.25f)
-            val sink = coordinator.wrapAudioSink(FakeInnerAudioSink())
+            val binding = coordinator.createBinding(isPrimary = true)
+            val sink = binding.wrapAudioSink(FakeInnerAudioSink())
             sink.configure(pcmConfig("track-1"))
             sink.play()
             sink.flush()
@@ -428,7 +431,8 @@ class PlaybackSeparationCoordinatorTest {
             coordinator.playbackEvents.collect { events.add(it) }
         }
         try {
-            val sink = coordinator.wrapAudioSink(FakeInnerAudioSink())
+            val binding = coordinator.createBinding(isPrimary = true)
+            val sink = binding.wrapAudioSink(FakeInnerAudioSink())
             sink.configure(pcmConfig("bitperfect-track"))
             sink.play()
             sink.flush()
@@ -437,12 +441,16 @@ class PlaybackSeparationCoordinatorTest {
             pumpIntoRunningWet(coordinator, sink)
 
             // Bit-Perfect activates while userEnabled=true -> skips 15 s grace and emits conflict event.
-            coordinator.onBitPerfectStateChanged(active = true)
+            coordinator.setExternalBlock(SeparationExternalBlockReason.BIT_PERFECT, active = true)
             sink.handleBuffer(makePcm16Buffer(1_024), 500_000L, 1)
             assertFalse(coordinator.snapshot.value.userEnabled)
-            assertTrue(coordinator.snapshot.value.bitPerfectBlocked)
+            assertTrue(coordinator.snapshot.value.isExternallyBlocked)
+            assertEquals(setOf(SeparationExternalBlockReason.BIT_PERFECT), coordinator.snapshot.value.externalBlockReasons)
             assertFalse(coordinator.isAudioOffloadBlocked.value)
-            assertEquals(listOf(SeparationPlaybackEvent.BitPerfectConflictDisabled), events)
+            assertEquals(
+                listOf(SeparationPlaybackEvent.ExternalRouteBlocked(SeparationExternalBlockReason.BIT_PERFECT)),
+                events,
+            )
 
             // Enabling while Bit-Perfect is active is rejected with conflict notice.
             coordinator.setEnabled(true)
@@ -450,7 +458,7 @@ class PlaybackSeparationCoordinatorTest {
             assertEquals(2, events.size)
 
             // Bit-Perfect deactivates -> user can enable, enter GRACE_UNITY, then Bit-Perfect silently releases.
-            coordinator.onBitPerfectStateChanged(active = false)
+            coordinator.setExternalBlock(SeparationExternalBlockReason.BIT_PERFECT, active = false)
             coordinator.setEnabled(true)
             pumpIntoRunningWet(coordinator, sink, startPtsUs = 600_000L)
             coordinator.setEnabled(false)
@@ -458,7 +466,7 @@ class PlaybackSeparationCoordinatorTest {
             assertEquals(SeparationSessionPhase.GRACE_UNITY, coordinator.snapshot.value.sessionPhase)
             assertTrue(coordinator.isAudioOffloadBlocked.value)
 
-            coordinator.onBitPerfectStateChanged(active = true)
+            coordinator.setExternalBlock(SeparationExternalBlockReason.BIT_PERFECT, active = true)
             sink.handleBuffer(makePcm16Buffer(1_024), 1_250_000L, 1)
             assertFalse(coordinator.isAudioOffloadBlocked.value)
             assertEquals("Bit-Perfect during grace must not emit an extra conflict event", 2, events.size)
@@ -478,14 +486,15 @@ class PlaybackSeparationCoordinatorTest {
             opusMappingFamily = 2,
             isOpusAmbisonics = true,
         )
-        coordinator.attachTrackBridgeForTesting(trackBridge)
+        val binding = coordinator.createBinding(isPrimary = true)
+        binding.attachTrackBridge(trackBridge)
 
         val events = CopyOnWriteArrayList<SeparationPlaybackEvent>()
         val collectJob = launch(Dispatchers.Unconfined) {
             coordinator.playbackEvents.collect { events.add(it) }
         }
         try {
-            val sink = coordinator.wrapAudioSink(FakeInnerAudioSink())
+            val sink = binding.wrapAudioSink(FakeInnerAudioSink())
             sink.configure(pcmConfig("opus-foa", sampleRateHz = 48_000, channelCount = 4))
 
             // Trigger 1: enabling while on an unsupported track.
@@ -559,7 +568,8 @@ class PlaybackSeparationCoordinatorTest {
         }
         try {
             // 1. Session init failure auto-disables switch and emits SessionInitFailed once.
-            val sink1 = coordinator.wrapAudioSink(FakeInnerAudioSink())
+            val binding1 = coordinator.createBinding(isPrimary = true)
+            val sink1 = binding1.wrapAudioSink(FakeInnerAudioSink())
             val listenerAdded = AtomicBoolean(false)
             val listenerRemoved = AtomicBoolean(false)
             val fakePlayer = Proxy.newProxyInstance(
@@ -581,7 +591,7 @@ class PlaybackSeparationCoordinatorTest {
                     else -> null
                 }
             } as Player
-            coordinator.attachPlayer(fakePlayer)
+            binding1.attachPlayer(fakePlayer)
             assertTrue(listenerAdded.get())
             assertTrue(coordinator.isPausedRefillEligibleSnapshot())
 
@@ -600,9 +610,10 @@ class PlaybackSeparationCoordinatorTest {
             assertTrue(schedulers.first().shutDown)
             assertFalse(coordinator.isPausedRefillEligibleSnapshot())
 
-            // Re-enter with a fresh AudioSink binding and trigger K=5 overload -> single event.
+            // Re-enter with a fresh binding and trigger K=5 overload -> single event.
             failInit.set(false)
-            val sink2 = coordinator.wrapAudioSink(FakeInnerAudioSink())
+            val binding2 = coordinator.createBinding(isPrimary = true)
+            val sink2 = binding2.wrapAudioSink(FakeInnerAudioSink())
             assertEquals("Second service lifecycle must get fresh grace scheduler", 2, schedulers.size)
             assertFalse(schedulers.last().shutDown)
 
@@ -647,7 +658,8 @@ class PlaybackSeparationCoordinatorTest {
             nanoClock = nanoClock,
         )
         try {
-            val sink = coordinator.wrapAudioSink(FakeInnerAudioSink())
+            val binding = coordinator.createBinding(isPrimary = true)
+            val sink = binding.wrapAudioSink(FakeInnerAudioSink())
             sink.configure(pcmConfig("perf-load-track"))
             sink.play()
             sink.flush()
@@ -755,7 +767,7 @@ class PlaybackSeparationCoordinatorTest {
             clockMs = AtomicLong(1_000L)::get,
             nanoTimeProvider = AtomicLong(0L)::get,
             threadPrioritySetter = {},
-            graceReleaseDelayMs = SeparationWorkerExecutor.DEFAULT_GRACE_RELEASE_DELAY_MS,
+            graceReleaseDelayMs = SeparationWorkerPool.DEFAULT_GRACE_RELEASE_DELAY_MS,
             prefillMaxMs = SourceSeparationAudioSink.DEFAULT_PREFILL_MAX_MS,
             absorbLeadWaitMaxMs = SourceSeparationAudioSink.DEFAULT_ABSORB_LEAD_WAIT_MAX_MS,
             eosHardTimeoutMs = SourceSeparationAudioSink.DEFAULT_EOS_HARD_TIMEOUT_MS,
@@ -763,7 +775,8 @@ class PlaybackSeparationCoordinatorTest {
         )
 
         assertEquals(0, startCount.get())
-        coordinator.attachPlayer(createFakePlayer())
+        val binding = coordinator.createBinding(isPrimary = true)
+        binding.attachPlayer(createFakePlayer())
         assertEquals(1, startCount.get())
         capturedCallback?.invoke()
 
@@ -792,14 +805,15 @@ class PlaybackSeparationCoordinatorTest {
             clockMs = AtomicLong(1_000L)::get,
             nanoTimeProvider = AtomicLong(0L)::get,
             threadPrioritySetter = {},
-            graceReleaseDelayMs = SeparationWorkerExecutor.DEFAULT_GRACE_RELEASE_DELAY_MS,
+            graceReleaseDelayMs = SeparationWorkerPool.DEFAULT_GRACE_RELEASE_DELAY_MS,
             prefillMaxMs = SourceSeparationAudioSink.DEFAULT_PREFILL_MAX_MS,
             absorbLeadWaitMaxMs = SourceSeparationAudioSink.DEFAULT_ABSORB_LEAD_WAIT_MAX_MS,
             eosHardTimeoutMs = SourceSeparationAudioSink.DEFAULT_EOS_HARD_TIMEOUT_MS,
             pausedRefillTargetUs = SourceSeparationAudioSink.DEFAULT_PAUSED_REFILL_TARGET_US,
         )
 
-        coordinator.attachPlayer(createFakePlayer())
+        val binding = coordinator.createBinding(isPrimary = true)
+        binding.attachPlayer(createFakePlayer())
         assertEquals(0, startCount.get())
         coordinator.onAudioRouteChanged()
         coordinator.release()
@@ -818,12 +832,54 @@ class PlaybackSeparationCoordinatorTest {
 
             override fun triggerPausedZeroOffsetRefill(listener: AudioSink.Listener?) = Unit
         }
-        coordinator.attachTrackBridge(customBridge)
+        val binding = coordinator.createBinding(isPrimary = true)
+        binding.attachTrackBridge(customBridge)
         assertEquals(
             SnoopedAudioFormat(MimeTypes.AUDIO_OPUS, opusMappingFamily = 2, isOpusAmbisonics = true),
             customBridge.findSnoopedAudioFormat("ambisonics"),
         )
         coordinator.release()
+    }
+
+    @Test
+    fun audioSinkReleaseAutoClosesBindingAndDetachesPlayerIdempotently() {
+        val coordinator = createCoordinator(FakeRuntimeProvider { Result.success(FakeInferenceSession()) })
+        try {
+            val listenerRemoved = AtomicInteger(0)
+            val player = Proxy.newProxyInstance(
+                Player::class.java.classLoader,
+                arrayOf(Player::class.java),
+            ) { _, method, _ ->
+                when (method.name) {
+                    "getPlaybackState" -> Player.STATE_READY
+                    "getPlayWhenReady" -> false
+                    "isCurrentMediaItemSeekable" -> true
+                    "removeListener" -> {
+                        listenerRemoved.incrementAndGet()
+                        null
+                    }
+                    else -> null
+                }
+            } as Player
+
+            val binding = coordinator.createBinding(isPrimary = true)
+            val sink = binding.wrapAudioSink(FakeInnerAudioSink())
+            binding.attachPlayer(player)
+            assertEquals(1, coordinator.activeBindingCount())
+
+            // Releasing the AudioSink without calling binding.close() must auto-close the binding cleanly.
+            sink.release()
+            assertEquals(0, coordinator.activeBindingCount())
+            assertEquals(1, listenerRemoved.get())
+
+            // Subsequent explicit binding.close() and second sink.release() remain idempotent no-ops.
+            binding.close()
+            sink.release()
+            assertEquals(0, coordinator.activeBindingCount())
+            assertEquals(1, listenerRemoved.get())
+        } finally {
+            coordinator.release()
+        }
     }
 
     @Test
@@ -833,7 +889,8 @@ class PlaybackSeparationCoordinatorTest {
         try {
             coordinator.restoreSavedBlend(0.0f)
             val inner = FakeInnerAudioSink()
-            val sink = coordinator.wrapAudioSink(inner)
+            val binding = coordinator.createBinding(isPrimary = true)
+            val sink = binding.wrapAudioSink(inner)
             sink.configure(pcmConfig("coord-paused-blend"))
             sink.play()
             sink.flush()

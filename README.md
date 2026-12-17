@@ -5,7 +5,7 @@ Headless, UI-agnostic, real-time causal vocal/accompaniment source separation li
 ## Modules
 
 - `:separation-core`: Pure Kotlin causal streaming DSP (`1..24` channels, Kaiser-windowed polyphase Sinc resampler, causal AGC, `0`-offset WOLA), TFLite FlatBuffer I/O contract preflight, model downloader/repository, and self-contained 4-ABI CPU native inference runtime (`bs-tfc-tdf-cpu-runtime`, Apache-2.0). Zero Media3, zero UI, and zero Google Play Services dependencies.
-- `:separation-media3`: Drop-in Media3 real-time `ForwardingAudioSink` + `TrackSelector` integration preserving downstream `AudioProcessor`s (`ReplayGain`, `Balance`, `SkipSilence`, `Sonic`), `AudioEffect`/EQ sessions, `audioFloatOutput`, gapless transitions, paused zero-offset refill, and calibrated low-latency live blend mixing, plus a DI-free headless controller. Zero UI and zero localized string resources.
+- `:separation-media3`: Drop-in Media3 real-time `ForwardingAudioSink` + `TrackSelector` integration preserving downstream `AudioProcessor`s (`ReplayGain`, `Balance`, `SkipSilence`, `Sonic`), `AudioEffect`/EQ sessions, `audioFloatOutput`, gapless transitions, paused in-memory stem/dry remix, paused zero-offset refill, and calibrated low-latency live blend mixing, plus a DI-free headless controller. Zero UI and zero localized string resources.
 
 ## Model Source Policy (Host-Specified)
 
@@ -27,6 +27,8 @@ val modelSpec = PinnedReleaseModelSpec(
 
 ## Quick Start (Media3 / ExoPlayer)
 
+The API uses a single orthogonal model for both single-player and multi-player hosts: one global `SourceSeparationPlaybackHooks` coordinator and one `SeparationPlaybackBinding` per `ExoPlayer` instance. All bindings share a single native inference session, model weight allocation, and worker thread; recurrent-cache slots start at **1 slot (`~0.9 MiB`)** and grow lazily on demand (up to `24` channel pairs) without clearing warm caches.
+
 ```kotlin
 val separation = Media3SourceSeparation.create(
     context = applicationContext,
@@ -35,6 +37,7 @@ val separation = Media3SourceSeparation.create(
     ),
 )
 val hooks = separation.playbackHooks
+val binding = hooks.createBinding(isPrimary = true)
 
 val renderersFactory = object : DefaultRenderersFactory(context) {
     override fun buildAudioSink(
@@ -47,24 +50,46 @@ val renderersFactory = object : DefaultRenderersFactory(context) {
             .setEnableFloatOutput(enableFloatOutput)
             .setEnableAudioOutputPlaybackParameters(enableAudioOutputPlaybackParams)
             .build()
-        return hooks.wrapAudioSink(baseSink)
+        return binding.wrapAudioSink(baseSink)
     }
 }
 
 val player = ExoPlayer.Builder(context, renderersFactory)
-    .setTrackSelector(hooks.createTrackSelector(context))
+    .setTrackSelector(binding.createTrackSelector(context))
     .build()
-hooks.attachPlayer(player)
+binding.attachPlayer(player)
+```
+
+### Multi-Deck Crossfade & Dynamic Multi-Player Support
+
+For dual-deck crossfade engines (e.g. `playerA` / `playerB` role swaps) or dynamic secondary players, create one `SeparationPlaybackBinding` per `ExoPlayer`:
+
+```kotlin
+val deckA = hooks.createBinding(isPrimary = true)
+val deckB = hooks.createBinding(isPrimary = false)
+
+// Wire each deck's RenderersFactory.buildAudioSink() via deckA.wrapAudioSink(...) / deckB.wrapAudioSink(...)
+// and each ExoPlayer.Builder via deckA.createTrackSelector(context) / deckB.createTrackSelector(context).
+deckA.attachPlayer(playerA)
+deckB.attachPlayer(playerB)
+
+// When decks swap roles during a crossfade:
+deckB.markAsPrimary()
+
+// When a standby/outgoing player is released or rebuilt (also auto-closed idempotently on AudioSink.release()):
+deckA.close()
 ```
 
 ### Integration Notes
 
-- **Audio Offload**: Combine user offload preference with `hooks.isAudioOffloadBlocked` via `effectiveAudioOffloadFlow(...)`.
-- **Audio Route Changes**: By default (`autoMonitorAudioRouteChanges = true`), `attachPlayer(player)` registers an `AudioManager.AudioDeviceCallback` and unregisters it on `release()`. Hosts with custom active-route observers can additionally call `hooks.onAudioRouteChanged()`.
-- **Custom `DefaultTrackSelector` Subclasses**: Compose `SeparationTrackSelectorHelper` in your own `DefaultTrackSelector` subclass and register it with `hooks.attachTrackBridge(helper)`.
+- **JVM Target**: Both modules build with JDK 21 toolchain while emitting **JVM 17 bytecode**, supporting both JVM 17 and JVM 21 host projects.
+- **Audio Offload**: Combine user offload preference with `hooks.isAudioOffloadBlocked` via `effectiveAudioOffloadFlow(...)` (automatically aggregated across all active bindings).
+- **External Route Blocking**: Call `hooks.setExternalBlock(reason, active)` with `SeparationExternalBlockReason.BIT_PERFECT`, `REMOTE_OUTPUT`, or `HOST_POLICY` (reflected in `state.externalBlockReasons` / `state.isExternallyBlocked` and surfaced via `SeparationPlaybackEvent.ExternalRouteBlocked(reason)`).
+- **Audio Route Changes**: By default (`autoMonitorAudioRouteChanges = true`), attaching a player registers an `AudioManager.AudioDeviceCallback` and unregisters it on `release()`. Hosts with custom active-route observers can additionally call `hooks.onAudioRouteChanged()`.
+- **Custom `DefaultTrackSelector` Subclasses**: Compose `SeparationTrackSelectorHelper` in your own `DefaultTrackSelector` subclass and register it per player with `binding.attachTrackBridge(helper)`.
 - **Custom Software PCM Decoders**: Supply `localPcmDecoderProbe = LocalPcmDecoderProbe { mime -> ... }` in `Media3SourceSeparationConfig`. Optional Media3/Jellyfin FFmpeg decoder libraries are detected safely via reflection by default (`useReflectiveFfmpegFallback = true`).
 - **User Notifications & Localization**: Collect `hooks.playbackEvents` and map each `SeparationPlaybackEvent` to localized UI feedback in the host app.
-- **Lifecycle**: Call `hooks.release()` when tearing down the player service, and `separation.close()` when disposing the facade.
+- **Lifecycle**: Call `binding.close()` when disposing an individual player (also triggered automatically and idempotently by `AudioSink.release()`), `hooks.release()` when tearing down the player service, and `separation.close()` when disposing the facade.
 
 ## Building from Source (Composite Build / F-Droid)
 
@@ -78,6 +103,8 @@ includeBuild("third_party/media3-causal-separation") {
     }
 }
 ```
+
+If the host project uses a different AGP version than this repository's `gradle/libs.versions.toml`, set `systemProp.separation.agpVersion=<host-agp-version>` in the host's root `gradle.properties` (or pass `-Pseparation.agpVersion=<host-agp-version>`) so AGP's single-version rule is satisfied without editing the submodule.
 
 ## License
 

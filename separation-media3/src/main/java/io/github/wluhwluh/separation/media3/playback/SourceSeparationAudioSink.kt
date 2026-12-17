@@ -44,6 +44,12 @@ internal interface SeparationSinkCallbacks {
         lastElapsedMs: Double,
         effectiveBudgetMs: Double,
     ) {}
+    /**
+     * Notified when wet frames starve during a suppressed overlap/grace window without disabling
+     * this sink, allowing the coordinator to shed lower-priority overlapping decks.
+     */
+    fun onOverlapContention() {}
+    fun onSinkReleased() {}
 }
 
 /**
@@ -57,18 +63,19 @@ internal class SourceSeparationAudioSink(
     private val inner: AudioSink,
     private val trackBridge: SeparationTrackBridge,
     private val passthroughProbe: PassthroughFallbackProbe,
-    private val workerExecutor: SeparationWorkerExecutor,
+    private val workerExecutor: SeparationWorkerPool.StreamHandle,
     private val wetStemRingBuffer: WetStemRingBuffer,
     private val overloadTracker: SeparationOverloadTracker,
     private val calibrator: DownstreamLatencyCalibrator = DownstreamLatencyCalibrator(),
     private val callbacks: SeparationSinkCallbacks = object : SeparationSinkCallbacks {},
     private val isPausedRefillEligible: () -> Boolean = { false },
+    private val isOverloadAutoDisableSuppressed: () -> Boolean = { false },
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val prefillMaxMs: Long = DEFAULT_PREFILL_MAX_MS,
     private val absorbLeadWaitMaxMs: Long = DEFAULT_ABSORB_LEAD_WAIT_MAX_MS,
     private val eosHardTimeoutMs: Long = DEFAULT_EOS_HARD_TIMEOUT_MS,
     private val pausedRefillTargetUs: Long = DEFAULT_PAUSED_REFILL_TARGET_US,
-    private val graceReleaseDelayMs: Long = SeparationWorkerExecutor.DEFAULT_GRACE_RELEASE_DELAY_MS,
+    private val graceReleaseDelayMs: Long = SeparationWorkerPool.DEFAULT_GRACE_RELEASE_DELAY_MS,
 ) : ForwardingAudioSink(inner) {
 
     internal enum class SinkState {
@@ -180,6 +187,9 @@ internal class SourceSeparationAudioSink(
         private set
 
     private val pendingControlCommand = AtomicReference<ControlCommand?>(null)
+    // Serializes cross-thread phase/offload-lock publications (audio, UI, worker, grace timer) so
+    // an older GRACE_UNITY/BYPASS_UNSUPPORTED callback cannot overwrite a newer IDLE release.
+    private val phasePublishLock = Any()
 
     // Audio-thread playback & state-machine state (fields read across threads are @Volatile).
     @Volatile
@@ -247,10 +257,15 @@ internal class SourceSeparationAudioSink(
     @Volatile
     private var hasBufferedDryInInner: Boolean = false
     private var eosRequested: Boolean = false
+    @Volatile
     private var eosForwardedToInner: Boolean = false
     private var eosStartMs: Long = TIME_UNSET_MS
     private var lastThrottledWallMs: Long = TIME_UNSET_MS
     private var lastWetUnderrunMarkedMs: Long = TIME_UNSET_MS
+    private var overlapWetStarvationStartMs: Long = TIME_UNSET_MS
+    private var resumeWetWithRampAfterDryFallback: Boolean = false
+    private var awaitingPostResumeAdvance: Boolean = false
+    private var resumeAnchorInnerPosUs: Long = DownstreamLatencyCalibrator.TIME_UNSET
 
     val isAudioOffloadBlocked: Boolean
         get() = isSeparationEffectivelyActive()
@@ -321,10 +336,12 @@ internal class SourceSeparationAudioSink(
                 pendingPausedInnerRemix.set(false)
                 pendingControlCommand.set(ControlCommand.ForceDisable)
                 workerExecutor.releaseSessionNow()
-                if (currentState == SinkState.BYPASS_UNSUPPORTED) {
-                    currentUnsupportedReason = null
-                    transitionState(SinkState.BYPASS)
-                }
+                currentUnsupportedReason = null
+                // Why publish unconditionally even when already in BYPASS: setSeparationEnabled(true)
+                // published isAudioOffloadBlocked=true for idle/standby decks (such as a dual-deck
+                // player's unused secondary deck) whose handleBuffer() may never run to consume
+                // ForceDisable, which would otherwise keep the coordinator's offload lock forever.
+                transitionState(SinkState.BYPASS)
                 return
             }
             graceActive.set(true)
@@ -332,17 +349,8 @@ internal class SourceSeparationAudioSink(
             workerExecutor.scheduleGraceRelease(delayMs = graceReleaseDelayMs) {
                 onGracePeriodExpired()
             }
-            if (!isPlaying) {
-                if (writtenFramesSinceReset > 0L && lastInnerWrittenWasWet) {
-                    // Schedule play()-time dry re-feed of unplayed AudioTrack frames while
-                    // preserving the hot 15 s GRACE_UNITY session and causal caches.
-                    pendingPausedInnerRemix.set(true)
-                }
-                currentPhase = SeparationSessionPhase.GRACE_UNITY
-                callbacks.onSessionPhaseChanged(
-                    phase = SeparationSessionPhase.GRACE_UNITY,
-                    isAudioOffloadBlocked = true,
-                )
+            if (!isPlaying || eosForwardedToInner) {
+                publishPausedDisablePhase()
             }
         }
     }
@@ -384,15 +392,8 @@ internal class SourceSeparationAudioSink(
             pendingPausedInnerRemix.set(false)
             currentUnsupportedReason = null
             transitionState(SinkState.BYPASS)
-        } else if (!isPlaying) {
-            if (writtenFramesSinceReset > 0L && lastInnerWrittenWasWet) {
-                pendingPausedInnerRemix.set(true)
-            }
-            currentPhase = SeparationSessionPhase.IDLE
-            callbacks.onSessionPhaseChanged(
-                phase = SeparationSessionPhase.IDLE,
-                isAudioOffloadBlocked = false,
-            )
+        } else if (!isPlaying || eosForwardedToInner) {
+            publishPausedDisablePhase()
         }
     }
 
@@ -435,12 +436,15 @@ internal class SourceSeparationAudioSink(
             ),
         )
         if (notifyNow) {
-            currentUnsupportedReason = unsupportedReason
-            currentPhase = SeparationSessionPhase.BYPASS_UNSUPPORTED
-            callbacks.onSessionPhaseChanged(
-                phase = SeparationSessionPhase.BYPASS_UNSUPPORTED,
-                isAudioOffloadBlocked = isSeparationEffectivelyActive(),
-            )
+            synchronized(phasePublishLock) {
+                if (!desiredEnabled) return
+                currentUnsupportedReason = unsupportedReason
+                currentPhase = SeparationSessionPhase.BYPASS_UNSUPPORTED
+                callbacks.onSessionPhaseChanged(
+                    phase = SeparationSessionPhase.BYPASS_UNSUPPORTED,
+                    isAudioOffloadBlocked = isSeparationEffectivelyActive(),
+                )
+            }
             callbacks.onUnsupportedTrackBypassed(
                 reason = unsupportedReason,
                 trigger = UnsupportedNoticeTrigger.TRACK_CHANGED_TO_UNSUPPORTED,
@@ -463,16 +467,14 @@ internal class SourceSeparationAudioSink(
             if (existing is ControlCommand.Enable || existing is ControlCommand.ForceDisable) return
             if (pendingControlCommand.compareAndSet(existing, ControlCommand.GraceExpired)) break
         }
-        if (!isPlaying && currentState != SinkState.BYPASS) {
-            if (writtenFramesSinceReset > 0L && lastInnerWrittenWasWet) {
-                pendingPausedInnerRemix.set(true)
+        if (!isPlaying || eosForwardedToInner) {
+            if (currentState == SinkState.BYPASS) {
+                publishPhase()
+            } else {
+                // While paused or already past EOS, handleBuffer() is idle; immediately release
+                // offload lock on phase observers.
+                publishPausedDisablePhase()
             }
-            // While paused, handleBuffer() is idle; immediately release offload lock on phase observers.
-            currentPhase = SeparationSessionPhase.IDLE
-            callbacks.onSessionPhaseChanged(
-                phase = SeparationSessionPhase.IDLE,
-                isAudioOffloadBlocked = false,
-            )
         }
     }
 
@@ -548,10 +550,11 @@ internal class SourceSeparationAudioSink(
         } else {
             1.0f
         }
-        val speedChanged = kotlin.math.abs(newSpeed - playbackSpeed) > 1e-4f
+        val prevSpeed = playbackSpeed
+        val speedChanged = kotlin.math.abs(newSpeed - prevSpeed) > 1e-4f
         playbackSpeed = newSpeed
         if (speedChanged) {
-            calibrator.onPlaybackSpeedChanged()
+            calibrator.onPlaybackSpeedChanged(previousSpeed = prevSpeed, newSpeed = newSpeed)
         }
         super.setPlaybackParameters(playbackParameters)
     }
@@ -582,7 +585,11 @@ internal class SourceSeparationAudioSink(
             }
 
             super.configure(audioSinkConfig)
-            calibrator.onStreamReset()
+            if (prevEval != null && prevEval.separationFormat != newEval.separationFormat) {
+                calibrator.onFormatChanged()
+            } else {
+                calibrator.onStreamReset()
+            }
             installActiveFormatImmediately(
                 newEval = newEval,
                 isNewTrack = prevEval == null || prevEval.periodUid != newEval.periodUid,
@@ -651,19 +658,41 @@ internal class SourceSeparationAudioSink(
                 transitionState(SinkState.RUN_WET)
             }
         }
+        var flushedInnerInRemix = false
         if (pendingPausedInnerRemix.getAndSet(false)) {
-            performPausedInnerRemixBeforePlay()
+            flushedInnerInRemix = performPausedInnerRemixBeforePlay()
         }
+        val shouldArmResumeAdvanceLatch = playbackStateChanged &&
+            !flushedInnerInRemix &&
+            playedSinceInnerReset &&
+            currentState != SinkState.BYPASS &&
+            currentState != SinkState.BYPASS_UNSUPPORTED
         if (playbackStateChanged) {
             callbacks.onPlaybackActiveChanged(isPlaying = true)
         }
         super.play()
+        if (shouldArmResumeAdvanceLatch) {
+            // Why bypass steady-state throttling until inner advances past this post-play anchor:
+            // on Android 12+, a RESUMING AudioTrack requires FrmRdy >= startThresholdInFrames
+            // (defaulting to full buffer capacity) before AudioFlinger advances Server, and times
+            // out to CBLK_DISABLED otherwise. Because AudioTrack::releaseBuffer()
+            // (restartIfDisabled) and maybeReportUnderrun() only run inside write(), throttling
+            // writes while innerPosUs stays frozen deadlocks output in silence until flush/seek or
+            // GRACE_UNITY expiry. Sampling after super.play() guarantees AudioTrackPositionTracker
+            // has already reset its timestamp poller back to the playhead domain.
+            awaitingPostResumeAdvance = true
+            resumeAnchorInnerPosUs = normalizedInnerPositionUs()
+            lastThrottledWallMs = TIME_UNSET_MS
+        }
         playedSinceInnerReset = true
     }
 
     override fun pause() {
         val playbackStateChanged = isPlaying
         isPlaying = false
+        overlapWetStarvationStartMs = TIME_UNSET_MS
+        clearPostResumeAdvanceLatch()
+        publishPendingDisableStateIfIdle()
         if (playbackStateChanged) {
             callbacks.onPlaybackActiveChanged(isPlaying = false)
         }
@@ -829,6 +858,7 @@ internal class SourceSeparationAudioSink(
             ) {
                 eosForwardedToInner = true
                 super.playToEndOfStream()
+                publishPendingDisableStateIfIdle()
             }
         } else if (!eosForwardedToInner) {
             eosForwardedToInner = true
@@ -888,8 +918,10 @@ internal class SourceSeparationAudioSink(
             SinkState.GRACE_UNITY,
             -> calibrator.effectiveAudioTrackBufferSizeUs(
                 innerBufferSizeUs = innerUs,
-                isSteadyThrottledPhase = !eosRequested && pendingCrossFormatTransition == null,
-                isTransitionPhase = false,
+                isSteadyThrottledPhase = !eosRequested &&
+                    pendingCrossFormatTransition == null &&
+                    !awaitingPostResumeAdvance,
+                isTransitionPhase = awaitingPostResumeAdvance,
             )
         }
     }
@@ -907,6 +939,7 @@ internal class SourceSeparationAudioSink(
             pendingCrossFormatTransition = null
             pending.outputStreamOffsetUs?.let { super.setOutputStreamOffsetUs(it) }
             super.configure(pending.evaluation.audioSinkConfig)
+            calibrator.onFormatChanged()
             installActiveFormatImmediately(
                 newEval = pending.evaluation,
                 isNewTrack = true,
@@ -969,7 +1002,8 @@ internal class SourceSeparationAudioSink(
         latestOutputStreamOffsetUs = null
         currentUnsupportedReason = null
         clearStreamPipelineState(preservePausedRefill = false)
-        calibrator.onStreamReset()
+        workerExecutor.releaseStreamSlots()
+        calibrator.onFormatChanged()
         super.reset()
         if (wasPlaying) {
             callbacks.onPlaybackActiveChanged(isPlaying = false)
@@ -995,6 +1029,7 @@ internal class SourceSeparationAudioSink(
         currentState = SinkState.BYPASS
         currentPhase = SeparationSessionPhase.IDLE
         super.release()
+        callbacks.onSinkReleased()
     }
 
     // -------------------------------------------------------------------------
@@ -1186,6 +1221,9 @@ internal class SourceSeparationAudioSink(
         absorbLeadStartMs = TIME_UNSET_MS
         lastThrottledWallMs = TIME_UNSET_MS
         lastWetUnderrunMarkedMs = TIME_UNSET_MS
+        overlapWetStarvationStartMs = TIME_UNSET_MS
+        resumeWetWithRampAfterDryFallback = false
+        clearPostResumeAdvanceLatch()
         if (target == DrainTarget.BYPASS_UNSUPPORTED && desiredEnabled) {
             transitionState(SinkState.BYPASS_UNSUPPORTED)
         } else {
@@ -1211,7 +1249,7 @@ internal class SourceSeparationAudioSink(
         pendingCrossFormatTransition = null
         transition.outputStreamOffsetUs?.let { super.setOutputStreamOffsetUs(it) }
         super.configure(transition.evaluation.audioSinkConfig)
-        calibrator.onStreamReset()
+        calibrator.onFormatChanged()
         clearStreamPipelineState(preservePausedRefill = false)
         installActiveFormatImmediately(
             newEval = transition.evaluation,
@@ -1421,13 +1459,16 @@ internal class SourceSeparationAudioSink(
                 val eosReady = isDrainingEos && availableWet >= dryRing.bufferedLeadFrames && availableWet > 0
                 if (availableWet >= minSwitchHeadroom || eosReady) {
                     val targetState = if (desiredEnabled) SinkState.RUN_WET else SinkState.GRACE_UNITY
-                    gainMixer.snapToGains(
-                        if (targetState == SinkState.GRACE_UNITY) {
-                            SourceSeparationMixCurve.UNITY_GAINS
-                        } else {
-                            userTargetGains
-                        },
-                    )
+                    if (targetState == SinkState.GRACE_UNITY) {
+                        gainMixer.snapToGains(SourceSeparationMixCurve.UNITY_GAINS)
+                    } else if (resumeWetWithRampAfterDryFallback) {
+                        // PRIME_DRY emitted unmodified dry PCM (equivalent to unity gains) while
+                        // wet frames caught up during overlap starvation; ramp back to avoid a step.
+                        gainMixer.snapToGains(SourceSeparationMixCurve.UNITY_GAINS)
+                        gainMixer.setTargetGains(userTargetGains)
+                    } else {
+                        gainMixer.snapToGains(userTargetGains)
+                    }
                     transitionState(targetState)
                 }
             }
@@ -1600,36 +1641,75 @@ internal class SourceSeparationAudioSink(
             }
 
             if (availWet <= 0) {
-                // Upstream starvation guard: only count wet underrun when dryRing still holds
+                // Upstream starvation guard: only count wet starvation when dryRing still holds
                 // substantial unconsumed frames (proving upstream is not stalled by a slow network).
                 val minInputForOverload = sourceChunkFramesForRate(sr)
                 if (!isDrainingEos &&
                     leadFrames >= minInputForOverload &&
-                    workerExecutor.isSessionReady &&
-                    overloadTracker.isWarmupComplete
+                    workerExecutor.isSessionReady
                 ) {
                     val now = clockMs()
-                    val blockIntervalMs = SeparationOverloadTracker.effectiveBlockBudgetMs(playbackSpeed).toLong()
-                    if (lastWetUnderrunMarkedMs == TIME_UNSET_MS || (now - lastWetUnderrunMarkedMs) >= blockIntervalMs) {
-                        lastWetUnderrunMarkedMs = now
-                        val triggered = overloadTracker.recordWetUnderrun(playbackSpeed)
-                        if (triggered) {
-                            val count = overloadTracker.consecutiveOverloadCount
-                            val budgetMs = overloadTracker.lastEffectiveBudgetMs
-                            desiredEnabled = false
-                            graceActive.set(false)
-                            pausedRefillPendingOnSessionReady.set(false)
-                            pausedRefillActive = false
-                            workerExecutor.releaseSessionNow()
-                            callbacks.onOverloadDetected(
-                                consecutiveCount = count,
-                                lastElapsedMs = budgetMs,
-                                effectiveBudgetMs = budgetMs,
-                            )
-                            beginDrainTo(DrainTarget.BYPASS)
+                    if (isOverloadAutoDisableSuppressed()) {
+                        // Why suppress auto-disable and fall back to dry audio during a multi-deck
+                        // crossfade and its short post-overlap grace window: overlapping decks share
+                        // one worker thread (plus dual decoding and optional tempo sync), so weaker
+                        // devices that run steady-state single-deck separation fine can briefly fall
+                        // behind. Briefly leaking dry PCM keeps playback glitch-free without permanently
+                        // shutting separation off; PRIME_DRY resumes RUN_WET once wet frames catch up.
+                        if (shouldFallbackToDryForOverlapStarvation(now)) {
+                            overlapWetStarvationStartMs = TIME_UNSET_MS
+                            overloadTracker.clearOverloadStreaks()
+                            callbacks.onOverlapContention()
+                            if (!desiredEnabled && !graceActive.get()) {
+                                beginDrainTo(DrainTarget.BYPASS)
+                                continue
+                            }
+                            resumeWetWithRampAfterDryFallback = true
+                            transitionState(SinkState.PRIME_DRY)
                             continue
                         }
+                        if (overloadTracker.isWarmupComplete) {
+                            val blockIntervalMs = SeparationOverloadTracker.effectiveBlockBudgetMs(playbackSpeed).toLong()
+                            if (lastWetUnderrunMarkedMs == TIME_UNSET_MS || (now - lastWetUnderrunMarkedMs) >= blockIntervalMs) {
+                                lastWetUnderrunMarkedMs = now
+                                if (overloadTracker.recordWetUnderrun(playbackSpeed)) {
+                                    overloadTracker.clearOverloadStreaks()
+                                    callbacks.onOverlapContention()
+                                    if (!desiredEnabled && !graceActive.get()) {
+                                        beginDrainTo(DrainTarget.BYPASS)
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        overlapWetStarvationStartMs = TIME_UNSET_MS
+                        if (overloadTracker.isWarmupComplete) {
+                            val blockIntervalMs = SeparationOverloadTracker.effectiveBlockBudgetMs(playbackSpeed).toLong()
+                            if (lastWetUnderrunMarkedMs == TIME_UNSET_MS || (now - lastWetUnderrunMarkedMs) >= blockIntervalMs) {
+                                lastWetUnderrunMarkedMs = now
+                                val triggered = overloadTracker.recordWetUnderrun(playbackSpeed)
+                                if (triggered) {
+                                    val count = overloadTracker.consecutiveOverloadCount
+                                    val budgetMs = overloadTracker.lastEffectiveBudgetMs
+                                    desiredEnabled = false
+                                    graceActive.set(false)
+                                    pausedRefillPendingOnSessionReady.set(false)
+                                    pausedRefillActive = false
+                                    workerExecutor.releaseSessionNow()
+                                    callbacks.onOverloadDetected(
+                                        consecutiveCount = count,
+                                        lastElapsedMs = budgetMs,
+                                        effectiveBudgetMs = budgetMs,
+                                    )
+                                    beginDrainTo(DrainTarget.BYPASS)
+                                    continue
+                                }
+                            }
+                        }
                     }
+                } else {
+                    overlapWetStarvationStartMs = TIME_UNSET_MS
                 }
                 return
             }
@@ -1648,18 +1728,18 @@ internal class SourceSeparationAudioSink(
      * resetting `CausalStreamingSeparationEngine` recurrent caches (zero re-warming), preserves
      * `audioSessionId`, and eliminates 150–500 ms of stale old-blend or disabled wet audio on resume.
      */
-    private fun performPausedInnerRemixBeforePlay() {
-        val eval = activeEval ?: return
-        val format = eval.separationFormat ?: return
+    private fun performPausedInnerRemixBeforePlay(): Boolean {
+        val eval = activeEval ?: return false
+        val format = eval.separationFormat ?: return false
         if (skipSilenceEnabled || eosForwardedToInner || pendingCrossFormatTransition != null) {
-            return
+            return false
         }
         if (currentState == SinkState.BYPASS || currentState == SinkState.BYPASS_UNSUPPORTED) {
-            return
+            return false
         }
 
         val w = dryRing.writeCursorFrames
-        if (w <= outputAnchorFrame) return
+        if (w <= outputAnchorFrame) return false
 
         val innerPosUs = normalizedInnerPositionUs()
         val fPlay: Long = when {
@@ -1668,20 +1748,20 @@ internal class SourceSeparationAudioSink(
                 // If a gapless boundary was already dispatched and hardware is still playing audio
                 // prior to the new track's PTS anchor, do not flush across the boundary.
                 if (lastDispatchedBoundaryFrame > 0L && innerPosUs < outputAnchorPtsUs) {
-                    return
+                    return false
                 }
                 // Bail out if inner's reported clock is in a different domain beyond what was written.
                 if (lastWrittenEndPtsUs != DownstreamLatencyCalibrator.TIME_UNSET &&
                     innerPosUs > lastWrittenEndPtsUs + MAX_INNER_POS_AHEAD_TOLERANCE_US
                 ) {
-                    return
+                    return false
                 }
                 val deltaUs = (innerPosUs - outputAnchorPtsUs).coerceAtLeast(0L)
                 outputAnchorFrame + durationUsToFrames(deltaUs, format.sampleRateHz)
             }
 
             !playedSinceInnerReset -> outputAnchorFrame
-            else -> return
+            else -> return false
         }
 
         val targetWet = desiredEnabled && eval.isSupported
@@ -1694,12 +1774,12 @@ internal class SourceSeparationAudioSink(
                 if (targetWet) userTargetGains else SourceSeparationMixCurve.UNITY_GAINS,
             )
             applyPendingControlCommands(inHandleBuffer = false)
-            return
+            return false
         }
 
         // Never rewind across an already-dispatched gapless track boundary.
         if (fPlay < lastDispatchedBoundaryFrame) {
-            return
+            return false
         }
 
         val hasData = when (targetSource) {
@@ -1710,7 +1790,7 @@ internal class SourceSeparationAudioSink(
                 dryRing.hasRetainedRange(fPlay, w)
         }
         if (!hasData) {
-            return
+            return false
         }
 
         // Compensate for DefaultAudioSink's TrimmingAudioProcessor re-arming encoderDelay on flush().
@@ -1721,7 +1801,7 @@ internal class SourceSeparationAudioSink(
             0
         }
         if (trimPrefixFrames > MAX_ENCODER_DELAY_COMPENSATION_FRAMES) {
-            return
+            return false
         }
 
         // Flush only downstream DefaultAudioSink/AudioTrack while keeping causal engine & rings intact.
@@ -1733,6 +1813,7 @@ internal class SourceSeparationAudioSink(
 
         super.flush()
         playedSinceInnerReset = false
+        clearPostResumeAdvanceLatch()
         calibrator.onStreamReset()
         lastThrottledWallMs = TIME_UNSET_MS
 
@@ -1758,6 +1839,7 @@ internal class SourceSeparationAudioSink(
 
         // Synchronize state machine (GRACE_UNITY / DRAIN_TO_BYPASS / BYPASS / RUN_WET) with remixed inner.
         applyPendingControlCommands(inHandleBuffer = false)
+        return true
     }
 
     private fun pumpRemixToInner(format: SeparationAudioFormat): Boolean {
@@ -1982,11 +2064,13 @@ internal class SourceSeparationAudioSink(
             lastInnerWrittenWasWet = true
             lastInnerWrittenGains = gainMixer.targetGains
             lastWetUnderrunMarkedMs = clockMs()
+            overlapWetStarvationStartMs = TIME_UNSET_MS
             overloadTracker.recordHealthyOutput()
             if (pausedRefillActive) {
                 pausedRefillWrittenFrames += frameCount.toLong()
             }
         }
+        workerExecutor.notifyOutputConsumed()
         if (firstWrittenPtsUs == DownstreamLatencyCalibrator.TIME_UNSET) {
             firstWrittenPtsUs = ptsUs
         }
@@ -2038,25 +2122,59 @@ internal class SourceSeparationAudioSink(
         return minOf(requestedFrames, remainingToBoundary)
     }
 
+    private fun clearPostResumeAdvanceLatch() {
+        awaitingPostResumeAdvance = false
+        resumeAnchorInnerPosUs = DownstreamLatencyCalibrator.TIME_UNSET
+    }
+
+    private fun isAwaitingPostResumeAdvance(innerPosUs: Long): Boolean {
+        if (!awaitingPostResumeAdvance) return false
+        if (innerPosUs == DownstreamLatencyCalibrator.TIME_UNSET) return true
+        val anchor = resumeAnchorInnerPosUs
+        if (anchor == DownstreamLatencyCalibrator.TIME_UNSET || innerPosUs < anchor) {
+            // Re-anchor if the first post-play position was unavailable or crossed a backward PTS
+            // discontinuity so the latch cannot stay stuck open indefinitely.
+            resumeAnchorInnerPosUs = innerPosUs
+            return true
+        }
+        val requiredAdvanceUs = (RESUME_ADVANCE_CONFIRM_MARGIN_WALL_US * playbackSpeed.toDouble())
+            .toLong()
+            .coerceIn(MIN_RESUME_ADVANCE_CONFIRM_US, MAX_RESUME_ADVANCE_CONFIRM_US)
+        if (innerPosUs - anchor >= requiredAdvanceUs) {
+            clearPostResumeAdvanceLatch()
+            return false
+        }
+        return true
+    }
+
     private fun shouldThrottleSteadyWrite(): Boolean {
         if (currentState != SinkState.RUN_WET && currentState != SinkState.GRACE_UNITY) {
             return false
         }
         if (lastWrittenEndPtsUs == DownstreamLatencyCalibrator.TIME_UNSET) return false
         val innerPosUs = normalizedInnerPositionUs()
+        if (isAwaitingPostResumeAdvance(innerPosUs)) {
+            return false
+        }
         return calibrator.shouldThrottle(
             lastWrittenEndPtsUs = lastWrittenEndPtsUs,
             firstWrittenPtsUs = firstWrittenPtsUs,
             innerPosUs = innerPosUs,
             playbackSpeed = playbackSpeed,
             isPlaying = isPlaying,
+            nowWallUs = clockMs() * 1_000L,
         )
     }
 
     private fun recordInnerBufferFull() {
         if (lastWrittenEndPtsUs == DownstreamLatencyCalibrator.TIME_UNSET) return
-        val innerBufUs = super.getAudioTrackBufferSizeUs()
         val innerPosUs = normalizedInnerPositionUs()
+        if (isAwaitingPostResumeAdvance(innerPosUs)) {
+            // Avoid inflating calibratedDownstreamWallUs with a frozen pre-advance position while
+            // topping up a RESUMING AudioTrack to its startThresholdInFrames.
+            return
+        }
+        val innerBufUs = super.getAudioTrackBufferSizeUs()
         val nowWallUs = clockMs() * 1_000L
         calibrator.onInnerBufferFull(
             lastWrittenEndPtsUs = lastWrittenEndPtsUs,
@@ -2124,6 +2242,9 @@ internal class SourceSeparationAudioSink(
         eosStartMs = TIME_UNSET_MS
         lastThrottledWallMs = TIME_UNSET_MS
         lastWetUnderrunMarkedMs = TIME_UNSET_MS
+        overlapWetStarvationStartMs = TIME_UNSET_MS
+        resumeWetWithRampAfterDryFallback = false
+        clearPostResumeAdvanceLatch()
         prefillFirstFrameMs = TIME_UNSET_MS
         absorbLeadStartMs = TIME_UNSET_MS
         pausedRefillWrittenFrames = 0L
@@ -2227,44 +2348,118 @@ internal class SourceSeparationAudioSink(
             (currentState == SinkState.DRAIN_TO_BYPASS && drainTarget == DrainTarget.BYPASS_UNSUPPORTED)
     }
 
+    private fun shouldFallbackToDryForOverlapStarvation(nowMs: Long): Boolean {
+        if (!isPlaying || writtenFramesSinceReset <= 0L) return false
+        if (lastWrittenEndPtsUs != DownstreamLatencyCalibrator.TIME_UNSET &&
+            calibrator.isCalibrated &&
+            !calibrator.isCalibrationArmed &&
+            calibrator.hasStartedAdvancing
+        ) {
+            val innerPosUs = normalizedInnerPositionUs()
+            if (innerPosUs != DownstreamLatencyCalibrator.TIME_UNSET) {
+                val diffWallUs = DownstreamLatencyCalibrator.computeDiffWallUs(
+                    lastWrittenEndPtsUs = lastWrittenEndPtsUs,
+                    innerPosUs = innerPosUs,
+                    playbackSpeed = playbackSpeed,
+                )
+                return (diffWallUs - calibrator.calibratedDownstreamWallUs) < OVERLAP_DRY_FALLBACK_HEADROOM_WALL_US
+            }
+        }
+        if (overlapWetStarvationStartMs == TIME_UNSET_MS) {
+            overlapWetStarvationStartMs = nowMs
+            return false
+        }
+        return (nowMs - overlapWetStarvationStartMs) >= OVERLAP_DRY_FALLBACK_WAIT_MS
+    }
+
     private fun transitionState(newState: SinkState) {
         if (currentState != newState) {
             currentState = newState
         }
+        if (newState != SinkState.RUN_WET && newState != SinkState.GRACE_UNITY) {
+            overlapWetStarvationStartMs = TIME_UNSET_MS
+        }
+        if (newState != SinkState.PRIME_DRY) {
+            resumeWetWithRampAfterDryFallback = false
+        }
         publishPhase()
     }
 
-    private fun publishPhase() {
-        val phase = when (currentState) {
-            SinkState.BYPASS -> SeparationSessionPhase.IDLE
-            SinkState.BYPASS_UNSUPPORTED -> SeparationSessionPhase.BYPASS_UNSUPPORTED
-            SinkState.PREFILL_WET,
-            SinkState.ABSORB_LEAD,
-            -> if (workerExecutor.isSessionLoading) {
-                SeparationSessionPhase.LOADING_MODEL
-            } else {
-                SeparationSessionPhase.PREFILLING
-            }
-
-            SinkState.PRIME_DRY -> when {
-                !desiredEnabled -> SeparationSessionPhase.GRACE_UNITY
-                workerExecutor.isSessionLoading -> SeparationSessionPhase.LOADING_MODEL
-                else -> SeparationSessionPhase.PREFILLING
-            }
-
-            SinkState.RUN_WET -> SeparationSessionPhase.RUNNING_WET
-            SinkState.GRACE_UNITY -> SeparationSessionPhase.GRACE_UNITY
-            SinkState.DRAIN_TO_BYPASS -> if (drainTarget == DrainTarget.BYPASS_UNSUPPORTED) {
-                SeparationSessionPhase.BYPASS_UNSUPPORTED
-            } else {
-                SeparationSessionPhase.IDLE
-            }
+    private fun publishPausedDisablePhase() {
+        if (!desiredEnabled &&
+            writtenFramesSinceReset > 0L &&
+            lastInnerWrittenWasWet &&
+            currentState != SinkState.BYPASS
+        ) {
+            pendingPausedInnerRemix.set(true)
         }
-        currentPhase = phase
-        callbacks.onSessionPhaseChanged(
-            phase = phase,
-            isAudioOffloadBlocked = isSeparationEffectivelyActive(),
-        )
+        synchronized(phasePublishLock) {
+            if (desiredEnabled) return
+            val pending = pendingControlCommand.get()
+            val pendingRelease = !graceActive.get() &&
+                (pending is ControlCommand.GraceExpired || pending is ControlCommand.ForceDisable)
+            val blocked = !pendingRelease && isSeparationEffectivelyActive()
+            val phase = if (blocked) SeparationSessionPhase.GRACE_UNITY else SeparationSessionPhase.IDLE
+            currentPhase = phase
+            callbacks.onSessionPhaseChanged(
+                phase = phase,
+                isAudioOffloadBlocked = blocked,
+            )
+        }
+    }
+
+    /**
+     * Re-publishes any queued disable/grace-expiry command right after the audio loop becomes idle
+     * (`pause()` or post-EOS `playToEndOfStream()`). Pairs with the `@Volatile` `isPlaying` /
+     * `eosForwardedToInner` checks in `setSeparationEnabled`, `forceDisableImmediately`, and
+     * `onGracePeriodExpired` so a concurrent pause cannot strand `isAudioOffloadBlocked = true`.
+     */
+    private fun publishPendingDisableStateIfIdle() {
+        val pending = pendingControlCommand.get() ?: return
+        if (!desiredEnabled && (
+                pending is ControlCommand.GraceExpired ||
+                    pending is ControlCommand.ForceDisable ||
+                    pending is ControlCommand.ManualDisable
+                )
+        ) {
+            publishPausedDisablePhase()
+        }
+    }
+
+    private fun publishPhase() {
+        synchronized(phasePublishLock) {
+            val phase = when (currentState) {
+                SinkState.BYPASS -> SeparationSessionPhase.IDLE
+                SinkState.BYPASS_UNSUPPORTED -> SeparationSessionPhase.BYPASS_UNSUPPORTED
+                SinkState.PREFILL_WET,
+                SinkState.ABSORB_LEAD,
+                -> if (workerExecutor.isSessionLoading) {
+                    SeparationSessionPhase.LOADING_MODEL
+                } else {
+                    SeparationSessionPhase.PREFILLING
+                }
+
+                SinkState.PRIME_DRY -> when {
+                    !desiredEnabled -> SeparationSessionPhase.GRACE_UNITY
+                    workerExecutor.isSessionLoading -> SeparationSessionPhase.LOADING_MODEL
+                    else -> SeparationSessionPhase.PREFILLING
+                }
+
+                SinkState.RUN_WET -> SeparationSessionPhase.RUNNING_WET
+                SinkState.GRACE_UNITY -> SeparationSessionPhase.GRACE_UNITY
+                SinkState.DRAIN_TO_BYPASS -> if (drainTarget == DrainTarget.BYPASS_UNSUPPORTED) {
+                    SeparationSessionPhase.BYPASS_UNSUPPORTED
+                } else {
+                    SeparationSessionPhase.IDLE
+                }
+            }
+            val blocked = isSeparationEffectivelyActive()
+            currentPhase = phase
+            callbacks.onSessionPhaseChanged(
+                phase = phase,
+                isAudioOffloadBlocked = blocked,
+            )
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -2324,6 +2519,7 @@ internal class SourceSeparationAudioSink(
         }
 
         override fun onAudioTrackInitialized(audioTrackConfig: AudioSink.AudioTrackConfig) {
+            clearPostResumeAdvanceLatch()
             calibrator.onStreamReset()
             downstreamListener?.onAudioTrackInitialized(audioTrackConfig)
         }
@@ -2366,6 +2562,11 @@ internal class SourceSeparationAudioSink(
         private const val MAX_INNER_POS_AHEAD_TOLERANCE_US: Long = 50_000L
         private const val TIME_UNSET_MS: Long = Long.MIN_VALUE
         private const val UNDERRUN_THROTTLE_ATTRIBUTION_WINDOW_MS: Long = 1_000L
+        private const val OVERLAP_DRY_FALLBACK_HEADROOM_WALL_US: Long = 60_000L
+        private const val OVERLAP_DRY_FALLBACK_WAIT_MS: Long = 100L
+        private const val RESUME_ADVANCE_CONFIRM_MARGIN_WALL_US: Long = 100_000L
+        private const val MIN_RESUME_ADVANCE_CONFIRM_US: Long = 25_000L
+        private const val MAX_RESUME_ADVANCE_CONFIRM_US: Long = 300_000L
         private val EMPTY_FLOATS = FloatArray(0)
 
         internal fun mapMedia3PcmEncoding(media3Encoding: Int): PcmEncoding? = when (media3Encoding) {

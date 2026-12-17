@@ -18,6 +18,7 @@ import io.github.wluhwluh.separation.core.model.SourceSeparationMixCurve
 import io.github.wluhwluh.separation.core.repository.SourceSeparationModelRepository
 import io.github.wluhwluh.separation.core.runtime.SourceSeparationInferenceSession
 import io.github.wluhwluh.separation.core.runtime.SourceSeparationRuntimeProvider
+import io.github.wluhwluh.separation.media3.model.SeparationExternalBlockReason
 import io.github.wluhwluh.separation.media3.model.SeparationSessionPhase
 import io.github.wluhwluh.separation.media3.model.SourceSeparationState
 import io.github.wluhwluh.separation.media3.preferences.SourceSeparationPreferencesStore
@@ -103,8 +104,9 @@ class RealSourceSeparationControllerTest {
         controller.setEnabled(true)
         waitForState(controller) { it.enabled }
 
-        coordinator.onBitPerfectStateChanged(active = true)
-        waitForState(controller) { !it.enabled && it.bitPerfectBlocked }
+        coordinator.setExternalBlock(SeparationExternalBlockReason.BIT_PERFECT, active = true)
+        waitForState(controller) { !it.enabled && it.isExternallyBlocked }
+        assertEquals(setOf(SeparationExternalBlockReason.BIT_PERFECT), controller.state.value.externalBlockReasons)
         controller.setEnabled(true)
         assertFalse(controller.state.value.enabled)
 
@@ -188,7 +190,8 @@ class RealSourceSeparationControllerTest {
                 else -> null
             }
         } as AudioSink
-        val sink = coordinator.wrapAudioSink(proxyDelegate)
+        val binding = coordinator.createBinding(isPrimary = true)
+        val sink = binding.wrapAudioSink(proxyDelegate)
         val pcmFormat = Format.Builder()
             .setSampleMimeType(MimeTypes.AUDIO_RAW)
             .setPcmEncoding(C.ENCODING_PCM_16BIT)
@@ -266,7 +269,7 @@ class RealSourceSeparationControllerTest {
             clockMs = AtomicLong(1_000L)::get,
             nanoTimeProvider = System::nanoTime,
             threadPrioritySetter = {},
-            graceReleaseDelayMs = SeparationWorkerExecutor.DEFAULT_GRACE_RELEASE_DELAY_MS,
+            graceReleaseDelayMs = SeparationWorkerPool.DEFAULT_GRACE_RELEASE_DELAY_MS,
             prefillMaxMs = SourceSeparationAudioSink.DEFAULT_PREFILL_MAX_MS,
             absorbLeadWaitMaxMs = SourceSeparationAudioSink.DEFAULT_ABSORB_LEAD_WAIT_MAX_MS,
             eosHardTimeoutMs = SourceSeparationAudioSink.DEFAULT_EOS_HARD_TIMEOUT_MS,
@@ -297,6 +300,7 @@ class RealSourceSeparationControllerTest {
             object : SourceSeparationInferenceSession {
                 override val actualCpuThreads: Int = numThreads ?: 1
                 override fun configurePairCount(pairCount: Int) {}
+                override fun ensurePairCapacity(minPairCount: Int) {}
                 override fun runPair(pairIndex: Int, packedInput: FloatArray, envInput: FloatArray, vocalOutput: FloatArray) {}
                 override fun resetPairCache(pairIndex: Int) {}
                 override fun resetCaches() {}

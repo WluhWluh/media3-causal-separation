@@ -43,6 +43,16 @@ class NativeCpuInferenceSession private constructor(
         currentPairCount = pairCount
     }
 
+    override fun ensurePairCapacity(minPairCount: Int) {
+        val handle = requireOpenHandle()
+        require(minPairCount in MIN_PAIR_COUNT..MAX_PAIR_COUNT) {
+            "minPairCount must be in $MIN_PAIR_COUNT..$MAX_PAIR_COUNT, got $minPairCount"
+        }
+        if (minPairCount <= currentPairCount) return
+        nativeBridge.ensurePairCapacity(handle, minPairCount)
+        currentPairCount = minPairCount
+    }
+
     override fun runPair(
         pairIndex: Int,
         packedInput: FloatArray,

@@ -38,6 +38,15 @@ enum class UnsupportedNoticeTrigger {
 }
 
 /**
+ * Reason why an external host route or policy currently blocks real-time source separation.
+ */
+enum class SeparationExternalBlockReason {
+    BIT_PERFECT,
+    REMOTE_OUTPUT,
+    HOST_POLICY,
+}
+
+/**
  * Transient one-shot playback events consumed on the main thread for host-formatted user feedback.
  *
  * Why structured events without strings: `:separation-media3` contains zero `res/` strings so
@@ -64,7 +73,9 @@ sealed interface SeparationPlaybackEvent {
         val detail: String? = null,
     ) : SeparationPlaybackEvent
 
-    data object BitPerfectConflictDisabled : SeparationPlaybackEvent
+    data class ExternalRouteBlocked(
+        val reason: SeparationExternalBlockReason,
+    ) : SeparationPlaybackEvent
 }
 
 /**
@@ -81,9 +92,13 @@ data class SourceSeparationState(
     val liveBlend: Float = SourceSeparationMixCurve.DEFAULT_BLEND,
     val localModelState: LocalModelState = LocalModelState.Missing,
     val transferState: ModelTransferState = ModelTransferState.Idle,
-    val bitPerfectBlocked: Boolean = false,
     val isHydrating: Boolean = true,
+    val externalBlockReasons: Set<SeparationExternalBlockReason> = emptySet(),
 ) {
+    /** Whether any external route or host policy (e.g. Bit-Perfect, Cast) currently blocks separation. */
+    val isExternallyBlocked: Boolean
+        get() = externalBlockReasons.isNotEmpty()
+
     /** Whether a local model artifact exists on disk and can be passed to session creation. */
     val isModelReady: Boolean
         get() = localModelState.isAvailableForSession

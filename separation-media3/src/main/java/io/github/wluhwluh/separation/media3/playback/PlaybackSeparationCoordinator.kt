@@ -17,6 +17,7 @@ import io.github.wluhwluh.separation.core.model.SessionCreationFailureReason
 import io.github.wluhwluh.separation.core.model.SourceSeparationMixCurve
 import io.github.wluhwluh.separation.core.repository.SourceSeparationModelRepository
 import io.github.wluhwluh.separation.core.runtime.SourceSeparationRuntimeProvider
+import io.github.wluhwluh.separation.media3.model.SeparationExternalBlockReason
 import io.github.wluhwluh.separation.media3.model.SeparationPlaybackEvent
 import io.github.wluhwluh.separation.media3.model.SeparationSessionPhase
 import io.github.wluhwluh.separation.media3.model.SeparationUnsupportedReason
@@ -111,17 +112,23 @@ data class PlaybackSeparationSnapshot(
     val performanceLoadPercent: Int? = null,
     val savedBlend: Float = SourceSeparationMixCurve.DEFAULT_BLEND,
     val liveBlend: Float = SourceSeparationMixCurve.DEFAULT_BLEND,
-    val bitPerfectBlocked: Boolean = false,
     val isAudioOffloadBlocked: Boolean = false,
-)
+    val externalBlockReasons: Set<SeparationExternalBlockReason> = emptySet(),
+) {
+    /** Whether any external route or host policy currently blocks separation. */
+    val isExternallyBlocked: Boolean
+        get() = externalBlockReasons.isNotEmpty()
+}
 
 /**
- * Playback coordinator bridging Media3 `ExoPlayer` / `RenderersFactory`, [SeparationTrackSelector]
- * (or custom [SeparationTrackBridge]), [SeparationWorkerExecutor], and [SourceSeparationAudioSink].
+ * Unified playback coordinator bridging one or more Media3 `ExoPlayer` / `RenderersFactory`
+ * instances, per-binding [SeparationTrackSelector] (or custom [SeparationTrackBridge]),
+ * [SeparationWorkerPool], and [SourceSeparationAudioSink].
  *
- * Designed to be re-entrant across multiple service create/destroy cycles within the same
- * application process: each [wrapAudioSink] creates a fresh worker/sink binding and safely tears
- * down any superseded binding.
+ * Single-player hosts create one [SeparationPlaybackBinding]; dual-deck crossfade engines and
+ * dynamic multi-player hosts create one binding per player. All bindings share one native inference
+ * session, one model weight allocation, and one worker thread pool, growing recurrent-cache slots
+ * on demand from 1 slot (`~0.9 MiB`) without clearing warm caches.
  */
 @OptIn(UnstableApi::class)
 class PlaybackSeparationCoordinator internal constructor(
@@ -140,6 +147,7 @@ class PlaybackSeparationCoordinator internal constructor(
     private val absorbLeadWaitMaxMs: Long,
     private val eosHardTimeoutMs: Long,
     private val pausedRefillTargetUs: Long,
+    private val postOverlapOverloadGraceMs: Long = DEFAULT_POST_OVERLAP_OVERLOAD_GRACE_MS,
 ) : SourceSeparationPlaybackHooks {
 
     @JvmOverloads
@@ -168,60 +176,106 @@ class PlaybackSeparationCoordinator internal constructor(
         nanoTimeProvider = System::nanoTime,
         threadPrioritySetter = {
             try {
-                Process.setThreadPriority(SeparationWorkerExecutor.WORKER_THREAD_PRIORITY)
+                Process.setThreadPriority(SeparationWorkerPool.WORKER_THREAD_PRIORITY)
             } catch (_: Throwable) {
             }
         },
-        graceReleaseDelayMs = SeparationWorkerExecutor.DEFAULT_GRACE_RELEASE_DELAY_MS,
+        graceReleaseDelayMs = SeparationWorkerPool.DEFAULT_GRACE_RELEASE_DELAY_MS,
         prefillMaxMs = SourceSeparationAudioSink.DEFAULT_PREFILL_MAX_MS,
         absorbLeadWaitMaxMs = SourceSeparationAudioSink.DEFAULT_ABSORB_LEAD_WAIT_MAX_MS,
         eosHardTimeoutMs = SourceSeparationAudioSink.DEFAULT_EOS_HARD_TIMEOUT_MS,
         pausedRefillTargetUs = SourceSeparationAudioSink.DEFAULT_PAUSED_REFILL_TARGET_US,
     )
 
-    private class ActiveSinkBinding(
+    private class ManagedBinding(
         val id: Long,
-        val workerExecutor: SeparationWorkerExecutor,
-        val audioSink: SourceSeparationAudioSink,
-    )
+    ) {
+        val pausedRefillEligible = AtomicBoolean(false)
+
+        @Volatile
+        var trackBridge: SeparationTrackBridge? = null
+
+        val dynamicTrackBridge: SeparationTrackBridge = object : SeparationTrackBridge {
+            override fun findSnoopedAudioFormat(periodUid: Any?): SnoopedAudioFormat? =
+                trackBridge?.findSnoopedAudioFormat(periodUid)
+
+            override fun triggerPausedZeroOffsetRefill(listener: AudioSink.Listener?) {
+                trackBridge?.triggerPausedZeroOffsetRefill(listener)
+            }
+        }
+
+        // Guarded by [stateLock].
+        var streamHandle: SeparationWorkerPool.StreamHandle? = null
+        var audioSink: SourceSeparationAudioSink? = null
+        var overloadTracker: SeparationOverloadTracker? = null
+        var attachedPlayer: Player? = null
+        var attachedPlayerListener: Player.Listener? = null
+        var isPlaying: Boolean = false
+        var phase: SeparationSessionPhase = SeparationSessionPhase.IDLE
+        var unsupportedReason: SeparationUnsupportedReason? = null
+        var unsupportedNoticeEmittedAsPrimary: Boolean = false
+        var isOffloadBlocked: Boolean = false
+        var cachedLoadPercent: Int? = null
+        var degradedForOverlap: Boolean = false
+        var closed: Boolean = false
+    }
+
+    private inner class BindingHandleImpl(
+        private val managed: ManagedBinding,
+    ) : SeparationPlaybackBinding {
+        override val bindingId: Long
+            get() = managed.id
+
+        override fun createTrackSelector(context: Context): TrackSelector {
+            val selector = SeparationTrackSelector(context)
+            managed.trackBridge = selector
+            return selector
+        }
+
+        override fun attachTrackBridge(bridge: SeparationTrackBridge?) {
+            managed.trackBridge = bridge
+        }
+
+        override fun wrapAudioSink(delegate: AudioSink): AudioSink =
+            wrapAudioSinkForBinding(managed = managed, delegate = delegate)
+
+        override fun attachPlayer(player: Player) =
+            attachPlayerForBinding(managed = managed, player = player)
+
+        override fun markAsPrimary() = markBindingAsPrimary(managed.id)
+
+        override fun close() = closeBinding(bindingId = managed.id, expectedSink = null)
+    }
 
     private val stateLock = Any()
+
     // Dedicated lock serializing AudioDeviceRouteMonitor start()/stop() without nesting under stateLock.
     private val routeMonitorLock = Any()
-    private val pausedRefillEligible = AtomicBoolean(false)
-
-    @Volatile
-    private var currentTrackBridge: SeparationTrackBridge? = null
-
-    private val dynamicTrackBridge = object : SeparationTrackBridge {
-        override fun findSnoopedAudioFormat(periodUid: Any?): SnoopedAudioFormat? {
-            return currentTrackBridge?.findSnoopedAudioFormat(periodUid)
-        }
-
-        override fun triggerPausedZeroOffsetRefill(listener: AudioSink.Listener?) {
-            currentTrackBridge?.triggerPausedZeroOffsetRefill(listener)
-        }
-    }
 
     // Mutable playback state below is guarded by [stateLock] (activeRouteMonitor is guarded by [routeMonitorLock]).
     private var bindingSequence: Long = 0L
-    private var activeBinding: ActiveSinkBinding? = null
-    private var attachedPlayer: Player? = null
-    private var attachedPlayerListener: Player.Listener? = null
+    private var workerPool: SeparationWorkerPool? = null
+    private val bindings = LinkedHashMap<Long, ManagedBinding>()
+    private var primaryBindingId: Long? = null
     private var activeRouteMonitor: AudioDeviceRouteMonitor? = null
 
     private var userEnabled: Boolean = false
-    private var latestIsPlaying: Boolean = false
-    private var latestPhase: SeparationSessionPhase = SeparationSessionPhase.IDLE
-    private var latestUnsupportedReason: SeparationUnsupportedReason? = null
-    private var cachedPerformanceLoadPercent: Int? = null
     private var publishedPerformanceLoadPercent: Int? = null
     private var lastPerformanceLoadPublishMs: Long = Long.MIN_VALUE
     private var savedBlend: Float = SourceSeparationMixCurve.DEFAULT_BLEND
     private var liveBlend: Float = SourceSeparationMixCurve.DEFAULT_BLEND
-    private var bitPerfectBlocked: Boolean = false
-    private var latestOffloadBlocked: Boolean = false
+    private val activeExternalBlocks = LinkedHashSet<SeparationExternalBlockReason>()
     private var faultEmittedForCurrentActivation: Boolean = false
+
+    // Lock-free overlap-protection state updated only under [stateLock] in [updateOverlapStateLocked].
+    // On overlap exit we write [overlapOverloadGraceUntilMs] before clearing
+    // [isMultiDeckOverlapActive] (paired with reading [isMultiDeckOverlapActive] first below) so
+    // audio and worker threads never observe an unprotected gap between the two phases.
+    @Volatile
+    private var isMultiDeckOverlapActive: Boolean = false
+
+    @Volatile
+    private var overlapOverloadGraceUntilMs: Long = Long.MIN_VALUE
 
     private val _snapshot = MutableStateFlow(PlaybackSeparationSnapshot())
     val snapshot: StateFlow<PlaybackSeparationSnapshot> = _snapshot.asStateFlow()
@@ -237,31 +291,310 @@ class PlaybackSeparationCoordinator internal constructor(
     override val playbackEvents: SharedFlow<SeparationPlaybackEvent> = _playbackEvents.asSharedFlow()
 
     // -------------------------------------------------------------------------
-    // SourceSeparationPlaybackHooks (ExoPlayer & RenderersFactory entry points)
+    // SourceSeparationPlaybackHooks
     // -------------------------------------------------------------------------
 
-    override fun createTrackSelector(context: Context): TrackSelector {
-        val selector = SeparationTrackSelector(context)
-        currentTrackBridge = selector
-        return selector
+    override fun createBinding(isPrimary: Boolean): SeparationPlaybackBinding {
+        val managed = synchronized(stateLock) {
+            val id = ++bindingSequence
+            val binding = ManagedBinding(id = id)
+            bindings[id] = binding
+            if (isPrimary || primaryBindingId == null) {
+                primaryBindingId = id
+            }
+            publishStateLocked()
+            binding
+        }
+        return BindingHandleImpl(managed)
     }
 
-    override fun attachTrackBridge(bridge: SeparationTrackBridge?) {
-        currentTrackBridge = bridge
+    override fun setExternalBlock(
+        reason: SeparationExternalBlockReason,
+        active: Boolean,
+    ) {
+        var sinksToDisable: List<SourceSeparationAudioSink> = emptyList()
+        var eventToEmit: SeparationPlaybackEvent? = null
+
+        synchronized(stateLock) {
+            if (active) {
+                activeExternalBlocks.add(reason)
+                val wasUserEnabled = userEnabled
+                val needsStop = userEnabled ||
+                    bindings.values.any { it.isOffloadBlocked || it.phase != SeparationSessionPhase.IDLE }
+                userEnabled = false
+                faultEmittedForCurrentActivation = false
+                if (needsStop) {
+                    sinksToDisable = bindings.values.mapNotNull { binding ->
+                        binding.degradedForOverlap = false
+                        binding.audioSink
+                    }
+                    if (sinksToDisable.isEmpty()) {
+                        resetAllBindingTelemetryLocked()
+                    }
+                }
+                if (wasUserEnabled) {
+                    eventToEmit = SeparationPlaybackEvent.ExternalRouteBlocked(reason)
+                }
+            } else {
+                activeExternalBlocks.remove(reason)
+            }
+            publishStateLocked()
+        }
+
+        for (sink in sinksToDisable) {
+            sink.forceDisableImmediately()
+        }
+        eventToEmit?.let { _playbackEvents.tryEmit(it) }
     }
 
-    override fun wrapAudioSink(delegate: AudioSink): AudioSink {
+    override fun onAudioRouteChanged() {
+        val sinks = synchronized(stateLock) {
+            bindings.values.mapNotNull { it.audioSink }
+        }
+        for (sink in sinks) {
+            sink.notifyAudioRouteChanged()
+        }
+    }
+
+    override fun release() {
+        var poolToClose: SeparationWorkerPool?
+        val playersToDetach = ArrayList<Pair<Player, Player.Listener>>()
+
+        synchronized(stateLock) {
+            poolToClose = workerPool
+            workerPool = null
+
+            for (binding in bindings.values) {
+                binding.closed = true
+                binding.attachedPlayer?.let { p ->
+                    binding.attachedPlayerListener?.let { l -> playersToDetach.add(p to l) }
+                }
+                binding.attachedPlayer = null
+                binding.attachedPlayerListener = null
+                binding.trackBridge = null
+                binding.streamHandle = null
+                binding.audioSink = null
+                binding.overloadTracker = null
+                binding.isPlaying = false
+                binding.pausedRefillEligible.set(false)
+            }
+            bindings.clear()
+            primaryBindingId = null
+            userEnabled = false
+            faultEmittedForCurrentActivation = false
+            isMultiDeckOverlapActive = false
+            overlapOverloadGraceUntilMs = Long.MIN_VALUE
+            clearPublishedPerformanceLoadLocked()
+            publishStateLocked()
+        }
+
+        synchronized(routeMonitorLock) {
+            activeRouteMonitor?.stop()
+            activeRouteMonitor = null
+        }
+        for ((player, listener) in playersToDetach) {
+            detachPlayerListenerSafely(player, listener)
+        }
+        poolToClose?.shutdownBlocking()
+    }
+
+    // -------------------------------------------------------------------------
+    // Public Control API (consumed by headless controller and tests)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Hydrates the persisted blend preference without emitting an unsupported-track notice.
+     */
+    fun restoreSavedBlend(blend: Float) {
+        val sanitized = SourceSeparationMixCurve.sanitizeBlend(blend)
+        val sinksToUpdate: List<SourceSeparationAudioSink> = synchronized(stateLock) {
+            savedBlend = sanitized
+            liveBlend = sanitized
+            val targets = if (userEnabled) {
+                bindings.values.mapNotNull { it.audioSink }
+            } else {
+                emptyList()
+            }
+            publishStateLocked()
+            targets
+        }
+        for (sink in sinksToUpdate) {
+            sink.setUserBlend(sanitized, isCommit = false)
+        }
+    }
+
+    /**
+     * Enables or manually disables separation across all bound players.
+     * Enabling automatically restores [PlaybackSeparationSnapshot.savedBlend]; manual disabling
+     * updates [PlaybackSeparationSnapshot.userEnabled] to `false` immediately while letting active
+     * sinks stay hot in `GRACE_UNITY` for `15 s`.
+     */
+    fun setEnabled(enabled: Boolean) {
+        if (enabled) {
+            var sinksToEnable: List<SourceSeparationAudioSink> = emptyList()
+            var targetBlend = SourceSeparationMixCurve.DEFAULT_BLEND
+            var blockEvent: SeparationPlaybackEvent? = null
+
+            synchronized(stateLock) {
+                if (activeExternalBlocks.isNotEmpty()) {
+                    userEnabled = false
+                    blockEvent = SeparationPlaybackEvent.ExternalRouteBlocked(activeExternalBlocks.first())
+                } else {
+                    userEnabled = true
+                    liveBlend = savedBlend
+                    targetBlend = savedBlend
+                    faultEmittedForCurrentActivation = false
+                    sinksToEnable = bindings.values.mapNotNull { binding ->
+                        binding.degradedForOverlap = false
+                        binding.unsupportedNoticeEmittedAsPrimary = false
+                        binding.audioSink
+                    }
+                }
+                publishStateLocked()
+            }
+
+            if (blockEvent != null) {
+                _playbackEvents.tryEmit(blockEvent!!)
+                return
+            }
+            for (sink in sinksToEnable) {
+                sink.setSeparationEnabled(enabled = true, blend = targetBlend)
+            }
+        } else {
+            var sinksToDisable: List<SourceSeparationAudioSink>
+            var targetBlend: Float
+
+            synchronized(stateLock) {
+                userEnabled = false
+                faultEmittedForCurrentActivation = false
+                sinksToDisable = bindings.values.mapNotNull { binding ->
+                    binding.degradedForOverlap = false
+                    binding.audioSink
+                }
+                targetBlend = savedBlend
+                if (sinksToDisable.isEmpty()) {
+                    resetAllBindingTelemetryLocked()
+                }
+                publishStateLocked()
+            }
+
+            for (sink in sinksToDisable) {
+                sink.setSeparationEnabled(enabled = false, blend = targetBlend)
+            }
+        }
+    }
+
+    /** Applies a live slider drag preview across all bound players without persisting [blend]. */
+    fun previewBlend(blend: Float) {
+        val sanitized = SourceSeparationMixCurve.sanitizeBlend(blend)
+        val sinks = synchronized(stateLock) {
+            liveBlend = sanitized
+            publishStateLocked()
+            bindings.values.mapNotNull { it.audioSink }
+        }
+        for (sink in sinks) {
+            sink.setUserBlend(sanitized, isCommit = false)
+        }
+    }
+
+    /**
+     * Commits a final slider position to [PlaybackSeparationSnapshot.savedBlend]. If separation is
+     * currently enabled while the primary track is unsupported, emits an unsupported-track notice once.
+     */
+    fun commitBlend(blend: Float) {
+        val sanitized = SourceSeparationMixCurve.sanitizeBlend(blend)
+        var sinks: List<SourceSeparationAudioSink>
+        var unsupportedToEmit: SeparationUnsupportedReason? = null
+
+        synchronized(stateLock) {
+            savedBlend = sanitized
+            liveBlend = sanitized
+            sinks = bindings.values.mapNotNull { it.audioSink }
+            val primary = primaryBindingLocked()
+            if (userEnabled && primary?.phase == SeparationSessionPhase.BYPASS_UNSUPPORTED) {
+                unsupportedToEmit =
+                    primary.unsupportedReason ?: SeparationUnsupportedReason.FORMAT_OR_CHANNEL_UNSUPPORTED
+            }
+            publishStateLocked()
+        }
+
+        for (sink in sinks) {
+            sink.setUserBlend(sanitized, isCommit = true)
+        }
+        unsupportedToEmit?.let { reason ->
+            _playbackEvents.tryEmit(
+                SeparationPlaybackEvent.UnsupportedTrackBypassed(
+                    reason = reason,
+                    trigger = UnsupportedNoticeTrigger.BLEND_COMMITTED_WHILE_UNSUPPORTED,
+                ),
+            )
+        }
+    }
+
+    /** Resets the mix slider to center (`0.5f`, unity balance). */
+    fun resetBlend() {
+        commitBlend(SourceSeparationMixCurve.DEFAULT_BLEND)
+    }
+
+    /** Immediately disables separation across all bound players and releases the shared session. */
+    fun forceDisableNow() {
+        val sinks = synchronized(stateLock) {
+            userEnabled = false
+            faultEmittedForCurrentActivation = false
+            val targets = bindings.values.mapNotNull { binding ->
+                binding.degradedForOverlap = false
+                binding.audioSink
+            }
+            if (targets.isEmpty()) {
+                resetAllBindingTelemetryLocked()
+            }
+            publishStateLocked()
+            targets
+        }
+        for (sink in sinks) {
+            sink.forceDisableImmediately()
+        }
+    }
+
+    fun diagnosticTelemetry(): String = synchronized(stateLock) {
+        if (bindings.isEmpty()) return@synchronized "unbound"
+        val primary = primaryBindingLocked()
+        if (bindings.size == 1) {
+            return@synchronized primary?.audioSink?.diagnosticTelemetry() ?: "unbound"
+        }
+        bindings.values.joinToString(" | ") { binding ->
+            val role = if (binding.id == primaryBindingId) "primary#${binding.id}" else "deck#${binding.id}"
+            "$role(${binding.audioSink?.diagnosticTelemetry() ?: "unwrapped"})"
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal Binding Lifecycle & State Aggregation
+    // -------------------------------------------------------------------------
+
+    private fun wrapAudioSinkForBinding(
+        managed: ManagedBinding,
+        delegate: AudioSink,
+    ): AudioSink {
         val wetRing = WetStemRingBuffer()
-        val overloadTracker = SeparationOverloadTracker()
+        val overloadTracker = SeparationOverloadTracker(
+            isOverloadSuppressed = ::isOverloadAutoDisableSuppressed,
+        )
         val calibrator = DownstreamLatencyCalibrator()
-        val graceScheduler = graceTimerSchedulerFactory()
-
-        val bindingId = synchronized(stateLock) { ++bindingSequence }
+        val bindingId = managed.id
         var sinkRef: SourceSeparationAudioSink? = null
 
-        val workerExecutor = SeparationWorkerExecutor(
-            runtimeProvider = runtimeProvider,
-            modelRepository = modelRepository,
+        val pool = synchronized(stateLock) {
+            check(!managed.closed && bindings[bindingId] === managed) {
+                "SeparationPlaybackBinding#$bindingId has already been closed"
+            }
+            getOrCreateWorkerPoolLocked()
+        }
+
+        val previousStreamHandle = synchronized(stateLock) { managed.streamHandle }
+        previousStreamHandle?.shutdownBlocking()
+
+        val streamHandle = pool.registerStream(
             wetStemRingBuffer = wetRing,
             overloadTracker = overloadTracker,
             listener = object : SeparationWorkerListener {
@@ -277,6 +610,7 @@ class PlaybackSeparationCoordinator internal constructor(
                         bindingId = bindingId,
                         event = SeparationPlaybackEvent.SessionInitFailed(reason = reason, detail = detail),
                         alreadyStoppedInSink = false,
+                        allowSecondaryIsolation = false,
                     )
                 }
 
@@ -308,6 +642,7 @@ class PlaybackSeparationCoordinator internal constructor(
                             effectiveBudgetMs = effectiveBudgetMs,
                         ),
                         alreadyStoppedInSink = false,
+                        allowSecondaryIsolation = true,
                     )
                 }
 
@@ -316,21 +651,17 @@ class PlaybackSeparationCoordinator internal constructor(
                         bindingId = bindingId,
                         event = SeparationPlaybackEvent.RuntimeFaultDisabled(detail = detail),
                         alreadyStoppedInSink = false,
+                        allowSecondaryIsolation = false,
                     )
                 }
             },
-            graceTimerScheduler = graceScheduler,
-            ownsGraceTimerScheduler = true,
-            numCpuThreads = numCpuThreads,
-            nanoTimeProvider = nanoTimeProvider,
-            threadPrioritySetter = threadPrioritySetter,
         )
 
         val sink = SourceSeparationAudioSink(
             inner = delegate,
-            trackBridge = dynamicTrackBridge,
+            trackBridge = managed.dynamicTrackBridge,
             passthroughProbe = passthroughProbe,
-            workerExecutor = workerExecutor,
+            workerExecutor = streamHandle,
             wetStemRingBuffer = wetRing,
             overloadTracker = overloadTracker,
             calibrator = calibrator,
@@ -339,34 +670,68 @@ class PlaybackSeparationCoordinator internal constructor(
                     phase: SeparationSessionPhase,
                     isAudioOffloadBlocked: Boolean,
                 ) {
+                    var rearmSink: SourceSeparationAudioSink? = null
+                    var rearmBlend = SourceSeparationMixCurve.DEFAULT_BLEND
                     synchronized(stateLock) {
-                        if (activeBinding?.id != bindingId) return
-                        latestPhase = phase
-                        latestOffloadBlocked = isAudioOffloadBlocked
-                        latestUnsupportedReason = if (phase == SeparationSessionPhase.BYPASS_UNSUPPORTED) {
-                            sinkRef?.currentUnsupportedReason ?: latestUnsupportedReason
+                        val binding = bindings[bindingId] ?: return
+                        if (binding.audioSink !== sinkRef) return
+                        binding.phase = phase
+                        binding.isOffloadBlocked = isAudioOffloadBlocked
+                        binding.unsupportedReason = if (phase == SeparationSessionPhase.BYPASS_UNSUPPORTED) {
+                            sinkRef?.currentUnsupportedReason ?: binding.unsupportedReason
                         } else {
+                            binding.unsupportedNoticeEmittedAsPrimary = false
                             null
                         }
-                        syncPerformanceLoadForPhaseLocked(phase)
+                        if (phase != SeparationSessionPhase.RUNNING_WET &&
+                            phase != SeparationSessionPhase.PREFILLING
+                        ) {
+                            binding.cachedLoadPercent = null
+                        }
+                        if (phase == SeparationSessionPhase.IDLE &&
+                            binding.degradedForOverlap &&
+                            (!binding.isPlaying || !isMultiDeckOverlapActive) &&
+                            userEnabled &&
+                            activeExternalBlocks.isEmpty()
+                        ) {
+                            // Wait until the degraded deck pauses/resets or the multi-deck overlap
+                            // finishes before re-arming it so a slower device does not thrash
+                            // between BYPASS and RUN_WET mid-crossfade.
+                            binding.degradedForOverlap = false
+                            rearmSink = binding.audioSink
+                            rearmBlend = liveBlend
+                        }
+                        syncPublishedPerformanceLoadLocked()
                         publishStateLocked()
                     }
+                    rearmSink?.setSeparationEnabled(enabled = true, blend = rearmBlend)
                 }
 
                 override fun onPlaybackActiveChanged(isPlaying: Boolean) {
+                    var sinksToRearm: List<SourceSeparationAudioSink> = emptyList()
+                    var rearmBlend = SourceSeparationMixCurve.DEFAULT_BLEND
                     synchronized(stateLock) {
-                        if (activeBinding?.id != bindingId || latestIsPlaying == isPlaying) return
-                        latestIsPlaying = isPlaying
-                        if (!isPlaying) {
-                            clearPerformanceLoadLocked(clearCached = false)
-                        } else if (latestPhase == SeparationSessionPhase.RUNNING_WET) {
-                            val cached = cachedPerformanceLoadPercent
-                            if (publishedPerformanceLoadPercent == null && cached != null) {
-                                publishedPerformanceLoadPercent = cached
-                                lastPerformanceLoadPublishMs = Long.MIN_VALUE
-                            }
+                        val binding = bindings[bindingId] ?: return
+                        if (binding.audioSink !== sinkRef || binding.isPlaying == isPlaying) return
+                        binding.isPlaying = isPlaying
+                        val overlapRearm = updateOverlapStateLocked()
+                        if (!isPlaying &&
+                            binding.degradedForOverlap &&
+                            binding.phase == SeparationSessionPhase.IDLE &&
+                            userEnabled &&
+                            activeExternalBlocks.isEmpty()
+                        ) {
+                            binding.degradedForOverlap = false
+                            sinksToRearm = overlapRearm + listOfNotNull(binding.audioSink)
+                        } else {
+                            sinksToRearm = overlapRearm
                         }
+                        rearmBlend = liveBlend
+                        syncPublishedPerformanceLoadLocked(forceImmediateOnResume = isPlaying)
                         publishStateLocked()
+                    }
+                    for (sink in sinksToRearm) {
+                        sink.setSeparationEnabled(enabled = true, blend = rearmBlend)
                     }
                 }
 
@@ -374,16 +739,18 @@ class PlaybackSeparationCoordinator internal constructor(
                     reason: SeparationUnsupportedReason,
                     trigger: UnsupportedNoticeTrigger,
                 ) {
-                    val isCurrent = synchronized(stateLock) {
-                        if (activeBinding?.id != bindingId) {
-                            false
-                        } else {
-                            latestUnsupportedReason = reason
-                            publishStateLocked()
-                            true
+                    val shouldEmit = synchronized(stateLock) {
+                        val binding = bindings[bindingId] ?: return
+                        if (binding.audioSink !== sinkRef) return
+                        binding.unsupportedReason = reason
+                        val isPrimary = binding.id == primaryBindingId
+                        if (isPrimary) {
+                            binding.unsupportedNoticeEmittedAsPrimary = true
                         }
+                        publishStateLocked()
+                        isPrimary
                     }
-                    if (isCurrent) {
+                    if (shouldEmit) {
                         _playbackEvents.tryEmit(
                             SeparationPlaybackEvent.UnsupportedTrackBypassed(
                                 reason = reason,
@@ -406,10 +773,20 @@ class PlaybackSeparationCoordinator internal constructor(
                             effectiveBudgetMs = effectiveBudgetMs,
                         ),
                         alreadyStoppedInSink = true,
+                        allowSecondaryIsolation = true,
                     )
                 }
+
+                override fun onOverlapContention() {
+                    handleOverlapContention(bindingId = bindingId)
+                }
+
+                override fun onSinkReleased() {
+                    closeBinding(bindingId = bindingId, expectedSink = sinkRef)
+                }
             },
-            isPausedRefillEligible = pausedRefillEligible::get,
+            isPausedRefillEligible = managed.pausedRefillEligible::get,
+            isOverloadAutoDisableSuppressed = ::isOverloadAutoDisableSuppressed,
             clockMs = clockMs,
             prefillMaxMs = prefillMaxMs,
             absorbLeadWaitMaxMs = absorbLeadWaitMaxMs,
@@ -419,42 +796,47 @@ class PlaybackSeparationCoordinator internal constructor(
         )
         sinkRef = sink
 
-        val newBinding = ActiveSinkBinding(
-            id = bindingId,
-            workerExecutor = workerExecutor,
-            audioSink = sink,
-        )
-
-        var previousBinding: ActiveSinkBinding?
         var shouldActivateImmediately = false
         var initialBlend = SourceSeparationMixCurve.DEFAULT_BLEND
+        var sinksToRearm: List<SourceSeparationAudioSink> = emptyList()
         synchronized(stateLock) {
-            previousBinding = activeBinding
-            activeBinding = newBinding
-            latestIsPlaying = false
-            latestPhase = SeparationSessionPhase.IDLE
-            latestUnsupportedReason = null
-            latestOffloadBlocked = false
-            clearPerformanceLoadLocked(clearCached = true)
-            shouldActivateImmediately = userEnabled && !bitPerfectBlocked
+            if (managed.closed || bindings[bindingId] !== managed) {
+                streamHandle.shutdownBlocking()
+                return sink
+            }
+            managed.streamHandle = streamHandle
+            managed.audioSink = sink
+            managed.overloadTracker = overloadTracker
+            managed.isPlaying = false
+            managed.phase = SeparationSessionPhase.IDLE
+            managed.unsupportedReason = null
+            managed.unsupportedNoticeEmittedAsPrimary = false
+            managed.isOffloadBlocked = false
+            managed.cachedLoadPercent = null
+            managed.degradedForOverlap = false
+            sinksToRearm = updateOverlapStateLocked()
+            shouldActivateImmediately = userEnabled && activeExternalBlocks.isEmpty()
             initialBlend = liveBlend
+            syncPublishedPerformanceLoadLocked()
             publishStateLocked()
         }
 
-        previousBinding?.workerExecutor?.shutdownBlocking()
         if (shouldActivateImmediately) {
             sink.setSeparationEnabled(enabled = true, blend = initialBlend)
+        }
+        for (rearm in sinksToRearm) {
+            rearm.setSeparationEnabled(enabled = true, blend = initialBlend)
         }
         return sink
     }
 
-    override fun attachPlayer(player: Player) {
+    private fun attachPlayerForBinding(managed: ManagedBinding, player: Player) {
         val listener = object : Player.Listener {
             override fun onEvents(player: Player, events: Player.Events) {
-                updatePausedRefillEligibility(
-                    playbackState = player.playbackState,
-                    playWhenReady = player.playWhenReady,
-                    isCurrentMediaItemSeekable = player.isCurrentMediaItemSeekable,
+                managed.pausedRefillEligible.set(
+                    player.playbackState == Player.STATE_READY &&
+                        !player.playWhenReady &&
+                        player.isCurrentMediaItemSeekable,
                 )
             }
         }
@@ -463,23 +845,142 @@ class PlaybackSeparationCoordinator internal constructor(
         var prevListener: Player.Listener?
 
         synchronized(stateLock) {
-            prevPlayer = attachedPlayer
-            prevListener = attachedPlayerListener
-            attachedPlayer = player
-            attachedPlayerListener = listener
+            if (managed.closed || bindings[managed.id] !== managed) return
+            prevPlayer = managed.attachedPlayer
+            prevListener = managed.attachedPlayerListener
+            managed.attachedPlayer = player
+            managed.attachedPlayerListener = listener
         }
 
         if (prevPlayer != null && prevListener != null) {
-            runCatching { prevPlayer.removeListener(prevListener) }
+            detachPlayerListenerSafely(prevPlayer!!, prevListener!!)
         }
 
-        // Why routeMonitorLock: serializes stop()/start() so a concurrent release() can never run
+        ensureRouteMonitorStartedIfNeeded {
+            synchronized(stateLock) { !managed.closed && managed.attachedPlayer === player }
+        }
+
+        managed.pausedRefillEligible.set(
+            player.playbackState == Player.STATE_READY &&
+                !player.playWhenReady &&
+                player.isCurrentMediaItemSeekable,
+        )
+        player.addListener(listener)
+    }
+
+    private fun markBindingAsPrimary(bindingId: Long) {
+        var delayedUnsupportedReason: SeparationUnsupportedReason? = null
+        synchronized(stateLock) {
+            val binding = bindings[bindingId] ?: return
+            if (binding.closed) return
+            primaryBindingId = bindingId
+            if (userEnabled &&
+                binding.phase == SeparationSessionPhase.BYPASS_UNSUPPORTED &&
+                !binding.unsupportedNoticeEmittedAsPrimary
+            ) {
+                binding.unsupportedNoticeEmittedAsPrimary = true
+                delayedUnsupportedReason =
+                    binding.unsupportedReason ?: SeparationUnsupportedReason.FORMAT_OR_CHANNEL_UNSUPPORTED
+            }
+            syncPublishedPerformanceLoadLocked(forceImmediateOnResume = true)
+            publishStateLocked()
+        }
+        delayedUnsupportedReason?.let { reason ->
+            _playbackEvents.tryEmit(
+                SeparationPlaybackEvent.UnsupportedTrackBypassed(
+                    reason = reason,
+                    trigger = UnsupportedNoticeTrigger.TRACK_CHANGED_TO_UNSUPPORTED,
+                ),
+            )
+        }
+    }
+
+    private fun closeBinding(
+        bindingId: Long,
+        expectedSink: SourceSeparationAudioSink?,
+    ) {
+        var streamToStop: SeparationWorkerPool.StreamHandle? = null
+        var playerToDetach: Player? = null
+        var listenerToDetach: Player.Listener? = null
+        var sinksToRearm: List<SourceSeparationAudioSink> = emptyList()
+        var rearmBlend = SourceSeparationMixCurve.DEFAULT_BLEND
+
+        synchronized(stateLock) {
+            val existing = bindings[bindingId] ?: return
+            // When triggered from AudioSink.release(), ignore stale sinks after wrapAudioSink() replacement.
+            if (expectedSink != null && existing.audioSink !== expectedSink) return
+            bindings.remove(bindingId)
+            existing.closed = true
+            existing.isPlaying = false
+            streamToStop = existing.streamHandle
+            existing.streamHandle = null
+            existing.audioSink = null
+            existing.overloadTracker = null
+            existing.trackBridge = null
+            playerToDetach = existing.attachedPlayer
+            listenerToDetach = existing.attachedPlayerListener
+            existing.attachedPlayer = null
+            existing.attachedPlayerListener = null
+            existing.pausedRefillEligible.set(false)
+
+            if (primaryBindingId == bindingId) {
+                primaryBindingId = selectFallbackPrimaryIdLocked()
+            }
+            sinksToRearm = updateOverlapStateLocked()
+            if (bindings.isEmpty()) {
+                overlapOverloadGraceUntilMs = Long.MIN_VALUE
+            }
+            rearmBlend = liveBlend
+            syncPublishedPerformanceLoadLocked(forceImmediateOnResume = true)
+            publishStateLocked()
+        }
+
+        if (playerToDetach != null && listenerToDetach != null) {
+            detachPlayerListenerSafely(playerToDetach!!, listenerToDetach!!)
+        }
+        streamToStop?.shutdownBlocking()
+        for (sink in sinksToRearm) {
+            sink.setSeparationEnabled(enabled = true, blend = rearmBlend)
+        }
+    }
+
+    private fun detachPlayerListenerSafely(player: Player, listener: Player.Listener) {
+        // Why looper check: AudioSink.release() runs on ExoPlayer's playback thread, whereas
+        // ExoPlayer.removeListener() enforces applicationLooper affinity.
+        val appLooper = runCatching { player.applicationLooper }.getOrNull()
+        val currentLooper = runCatching { Looper.myLooper() }.getOrNull()
+        if (appLooper != null && currentLooper != appLooper) {
+            val posted = runCatching {
+                Handler(appLooper).post { runCatching { player.removeListener(listener) } }
+            }.getOrDefault(false)
+            if (!posted) {
+                runCatching { player.removeListener(listener) }
+            }
+        } else {
+            runCatching { player.removeListener(listener) }
+        }
+    }
+
+    private fun getOrCreateWorkerPoolLocked(): SeparationWorkerPool {
+        val existing = workerPool
+        if (existing != null) return existing
+        return SeparationWorkerPool(
+            runtimeProvider = runtimeProvider,
+            modelRepository = modelRepository,
+            graceTimerScheduler = graceTimerSchedulerFactory(),
+            ownsGraceTimerScheduler = true,
+            numCpuThreads = numCpuThreads,
+            nanoTimeProvider = nanoTimeProvider,
+            threadPrioritySetter = threadPrioritySetter,
+        ).also { workerPool = it }
+    }
+
+    private fun ensureRouteMonitorStartedIfNeeded(stillAttachedCheck: () -> Boolean) {
+        // Why routeMonitorLock: serializes start()/stop() so a concurrent release() can never run
         // stop() before start() and leave an orphan AudioDeviceCallback registered.
         synchronized(routeMonitorLock) {
-            activeRouteMonitor?.stop()
-            activeRouteMonitor = null
-            val stillAttached = synchronized(stateLock) { attachedPlayer === player }
-            if (stillAttached && autoMonitorAudioRouteChanges) {
+            if (activeRouteMonitor != null) return
+            if (autoMonitorAudioRouteChanges && stillAttachedCheck()) {
                 val monitor = audioDeviceRouteMonitorFactory()
                 if (monitor != null) {
                     monitor.start { onAudioRouteChanged() }
@@ -487,275 +988,176 @@ class PlaybackSeparationCoordinator internal constructor(
                 }
             }
         }
-
-        updatePausedRefillEligibility(
-            playbackState = player.playbackState,
-            playWhenReady = player.playWhenReady,
-            isCurrentMediaItemSeekable = player.isCurrentMediaItemSeekable,
-        )
-        player.addListener(listener)
     }
 
-    override fun onBitPerfectStateChanged(active: Boolean) {
-        var sinkToDisable: SourceSeparationAudioSink? = null
-        var emitConflictEvent = false
+    // -------------------------------------------------------------------------
+    // Internal Test Seams
+    // -------------------------------------------------------------------------
 
-        synchronized(stateLock) {
-            bitPerfectBlocked = active
-            if (active) {
-                val wasUserEnabled = userEnabled
-                val needsStop = userEnabled ||
-                    latestOffloadBlocked ||
-                    latestPhase != SeparationSessionPhase.IDLE
-                userEnabled = false
-                faultEmittedForCurrentActivation = false
-                if (needsStop) {
-                    sinkToDisable = activeBinding?.audioSink
-                    if (sinkToDisable == null) {
-                        latestPhase = SeparationSessionPhase.IDLE
-                        latestUnsupportedReason = null
-                        latestOffloadBlocked = false
-                        clearPerformanceLoadLocked(clearCached = true)
+    internal fun isPausedRefillEligibleSnapshot(): Boolean = synchronized(stateLock) {
+        primaryBindingLocked()?.pausedRefillEligible?.get() ?: false
+    }
+
+    internal fun activeBindingCount(): Int = synchronized(stateLock) { bindings.size }
+
+    internal fun isOverloadAutoDisableSuppressed(nowMs: Long = clockMs()): Boolean {
+        if (isMultiDeckOverlapActive) return true
+        val graceUntil = overlapOverloadGraceUntilMs
+        return graceUntil != Long.MIN_VALUE && (graceUntil - nowMs) > 0L
+    }
+
+    private fun isPipelineActivePhase(phase: SeparationSessionPhase): Boolean =
+        phase == SeparationSessionPhase.LOADING_MODEL ||
+            phase == SeparationSessionPhase.PREFILLING ||
+            phase == SeparationSessionPhase.RUNNING_WET
+
+    private fun updateOverlapStateLocked(): List<SourceSeparationAudioSink> {
+        val nowOverlap = bindings.values.count { !it.closed && it.isPlaying } >= 2
+        val wasOverlap = isMultiDeckOverlapActive
+        if (nowOverlap) {
+            isMultiDeckOverlapActive = true
+            overlapOverloadGraceUntilMs = Long.MIN_VALUE
+            return emptyList()
+        }
+        if (wasOverlap) {
+            overlapOverloadGraceUntilMs = clockMs() + postOverlapOverloadGraceMs
+            isMultiDeckOverlapActive = false
+            if (userEnabled && activeExternalBlocks.isEmpty()) {
+                return bindings.values.mapNotNull { binding ->
+                    if (!binding.closed &&
+                        binding.degradedForOverlap &&
+                        binding.phase == SeparationSessionPhase.IDLE
+                    ) {
+                        binding.degradedForOverlap = false
+                        binding.audioSink
+                    } else {
+                        null
                     }
                 }
-                emitConflictEvent = wasUserEnabled
             }
-            publishStateLocked()
         }
-
-        sinkToDisable?.forceDisableImmediately()
-        if (emitConflictEvent) {
-            _playbackEvents.tryEmit(SeparationPlaybackEvent.BitPerfectConflictDisabled)
-        }
+        return emptyList()
     }
 
-    override fun onAudioRouteChanged() {
-        val sink = synchronized(stateLock) { activeBinding?.audioSink }
-        sink?.notifyAudioRouteChanged()
-    }
-
-    override fun release() {
-        var bindingToClose: ActiveSinkBinding?
-        var playerToDetach: Player?
-        var listenerToDetach: Player.Listener?
-
-        synchronized(stateLock) {
-            bindingToClose = activeBinding
-            playerToDetach = attachedPlayer
-            listenerToDetach = attachedPlayerListener
-            activeBinding = null
-            attachedPlayer = null
-            attachedPlayerListener = null
-            currentTrackBridge = null
-            pausedRefillEligible.set(false)
-            userEnabled = false
-            faultEmittedForCurrentActivation = false
-            latestIsPlaying = false
-            latestPhase = SeparationSessionPhase.IDLE
-            latestUnsupportedReason = null
-            latestOffloadBlocked = false
-            clearPerformanceLoadLocked(clearCached = true)
-            publishStateLocked()
-        }
-
-        synchronized(routeMonitorLock) {
-            activeRouteMonitor?.stop()
-            activeRouteMonitor = null
-        }
-        if (playerToDetach != null && listenerToDetach != null) {
-            runCatching { playerToDetach.removeListener(listenerToDetach) }
-        }
-        bindingToClose?.workerExecutor?.shutdownBlocking()
-    }
-
-    // -------------------------------------------------------------------------
-    // Public Control API (consumed by on-device tests and UI controller layer)
-    // -------------------------------------------------------------------------
-
-    /**
-     * Hydrates the persisted blend preference without emitting an unsupported-track notice.
-     */
-    fun restoreSavedBlend(blend: Float) {
-        val sanitized = SourceSeparationMixCurve.sanitizeBlend(blend)
-        var sinkToUpdate: SourceSeparationAudioSink? = null
-        synchronized(stateLock) {
-            savedBlend = sanitized
-            liveBlend = sanitized
-            if (userEnabled) {
-                sinkToUpdate = activeBinding?.audioSink
+    private fun shedSecondaryOverlappingBindingsLocked(): List<SourceSeparationAudioSink> {
+        if (!userEnabled || !isMultiDeckOverlapActive) return emptyList()
+        val primary = primaryBindingLocked()
+        // Only shed secondary decks while the primary deck still holds separation; otherwise keep
+        // the last remaining wet deck active (in PRIME_DRY/RUN_WET) so the shared native session
+        // stays warm until overlap finishes and the promoted primary deck can be re-armed.
+        if (primary == null || primary.closed || primary.degradedForOverlap) return emptyList()
+        return bindings.values.mapNotNull { other ->
+            if (other.id != primary.id &&
+                !other.closed &&
+                !other.degradedForOverlap &&
+                isPipelineActivePhase(other.phase)
+            ) {
+                other.degradedForOverlap = true
+                other.cachedLoadPercent = null
+                other.overloadTracker?.clearOverloadStreaks()
+                other.audioSink
+            } else {
+                null
             }
-            publishStateLocked()
         }
-        sinkToUpdate?.setUserBlend(sanitized, isCommit = false)
     }
 
-    /**
-     * Enables or manually disables separation.
-     * Enabling automatically restores [PlaybackSeparationSnapshot.savedBlend]; manual disabling
-     * updates [PlaybackSeparationSnapshot.userEnabled] to `false` immediately while letting the
-     * sink stay hot in `GRACE_UNITY` for `15 s`.
-     */
-    fun setEnabled(enabled: Boolean) {
-        if (enabled) {
-            var sinkToEnable: SourceSeparationAudioSink? = null
-            var targetBlend = SourceSeparationMixCurve.DEFAULT_BLEND
-            var blockedByBitPerfect = false
-
-            synchronized(stateLock) {
-                if (bitPerfectBlocked) {
-                    userEnabled = false
-                    blockedByBitPerfect = true
-                } else {
-                    userEnabled = true
-                    liveBlend = savedBlend
-                    targetBlend = savedBlend
-                    faultEmittedForCurrentActivation = false
-                    sinkToEnable = activeBinding?.audioSink
-                }
+    private fun handleOverlapContention(bindingId: Long) {
+        val sinksToStop = synchronized(stateLock) {
+            val binding = bindings[bindingId] ?: return
+            binding.overloadTracker?.clearOverloadStreaks()
+            val shed = shedSecondaryOverlappingBindingsLocked()
+            if (shed.isNotEmpty()) {
+                syncPublishedPerformanceLoadLocked()
                 publishStateLocked()
             }
-
-            if (blockedByBitPerfect) {
-                _playbackEvents.tryEmit(SeparationPlaybackEvent.BitPerfectConflictDisabled)
-                return
-            }
-            sinkToEnable?.setSeparationEnabled(enabled = true, blend = targetBlend)
-        } else {
-            var sinkToDisable: SourceSeparationAudioSink?
-            var targetBlend: Float
-
-            synchronized(stateLock) {
-                userEnabled = false
-                faultEmittedForCurrentActivation = false
-                sinkToDisable = activeBinding?.audioSink
-                targetBlend = savedBlend
-                if (sinkToDisable == null) {
-                    latestPhase = SeparationSessionPhase.IDLE
-                    latestUnsupportedReason = null
-                    latestOffloadBlocked = false
-                    clearPerformanceLoadLocked(clearCached = true)
-                }
-                publishStateLocked()
-            }
-
-            sinkToDisable?.setSeparationEnabled(enabled = false, blend = targetBlend)
+            shed
+        }
+        for (sink in sinksToStop) {
+            sink.forceDisableImmediately()
         }
     }
-
-    /** Applies a live slider drag preview without persisting [blend] or emitting unsupported notices. */
-    fun previewBlend(blend: Float) {
-        val sanitized = SourceSeparationMixCurve.sanitizeBlend(blend)
-        val sink = synchronized(stateLock) {
-            liveBlend = sanitized
-            publishStateLocked()
-            activeBinding?.audioSink
-        }
-        sink?.setUserBlend(sanitized, isCommit = false)
-    }
-
-    /**
-     * Commits a final slider position to [PlaybackSeparationSnapshot.savedBlend]. If separation is
-     * currently enabled on an unsupported track, emits an unsupported-track notice once.
-     */
-    fun commitBlend(blend: Float) {
-        val sanitized = SourceSeparationMixCurve.sanitizeBlend(blend)
-        var sink: SourceSeparationAudioSink?
-        var unsupportedToEmit: SeparationUnsupportedReason? = null
-
-        synchronized(stateLock) {
-            savedBlend = sanitized
-            liveBlend = sanitized
-            sink = activeBinding?.audioSink
-            if (userEnabled && latestPhase == SeparationSessionPhase.BYPASS_UNSUPPORTED) {
-                unsupportedToEmit =
-                    latestUnsupportedReason ?: SeparationUnsupportedReason.FORMAT_OR_CHANNEL_UNSUPPORTED
-            }
-            publishStateLocked()
-        }
-
-        sink?.setUserBlend(sanitized, isCommit = true)
-        unsupportedToEmit?.let { reason ->
-            _playbackEvents.tryEmit(
-                SeparationPlaybackEvent.UnsupportedTrackBypassed(
-                    reason = reason,
-                    trigger = UnsupportedNoticeTrigger.BLEND_COMMITTED_WHILE_UNSUPPORTED,
-                ),
-            )
-        }
-    }
-
-    /** Resets the mix slider to center (`0.5f`, unity balance). */
-    fun resetBlend() {
-        commitBlend(SourceSeparationMixCurve.DEFAULT_BLEND)
-    }
-
-    /** Immediately disables separation, skipping the `15 s` grace period and releasing the session. */
-    fun forceDisableNow() {
-        val sink = synchronized(stateLock) {
-            userEnabled = false
-            faultEmittedForCurrentActivation = false
-            val current = activeBinding?.audioSink
-            if (current == null) {
-                latestPhase = SeparationSessionPhase.IDLE
-                latestUnsupportedReason = null
-                latestOffloadBlocked = false
-                clearPerformanceLoadLocked(clearCached = true)
-            }
-            publishStateLocked()
-            current
-        }
-        sink?.forceDisableImmediately()
-    }
-
-    fun diagnosticTelemetry(): String = synchronized(stateLock) {
-        activeBinding?.audioSink?.diagnosticTelemetry() ?: "unbound"
-    }
-
-    // -------------------------------------------------------------------------
-    // Internal Helpers & Test Seams
-    // -------------------------------------------------------------------------
-
-    internal fun attachTrackBridgeForTesting(bridge: SeparationTrackBridge?) {
-        currentTrackBridge = bridge
-    }
-
-    internal fun updatePausedRefillEligibility(
-        playbackState: Int,
-        playWhenReady: Boolean,
-        isCurrentMediaItemSeekable: Boolean,
-    ) {
-        pausedRefillEligible.set(
-            playbackState == Player.STATE_READY &&
-                !playWhenReady &&
-                isCurrentMediaItemSeekable,
-        )
-    }
-
-    internal fun isPausedRefillEligibleSnapshot(): Boolean = pausedRefillEligible.get()
 
     private fun handleFaultDisable(
         bindingId: Long,
         event: SeparationPlaybackEvent,
         alreadyStoppedInSink: Boolean,
+        allowSecondaryIsolation: Boolean,
     ) {
-        var sinkToStop: SourceSeparationAudioSink? = null
+        var sinksToStop: List<SourceSeparationAudioSink> = emptyList()
+        var sinkToRearm: SourceSeparationAudioSink? = null
+        var rearmBlend = SourceSeparationMixCurve.DEFAULT_BLEND
         var shouldEmitEvent = false
 
         synchronized(stateLock) {
-            if (activeBinding?.id != bindingId) return
-            if (faultEmittedForCurrentActivation) return
-            val wasActive = userEnabled || latestOffloadBlocked
-            faultEmittedForCurrentActivation = true
-            userEnabled = false
-            if (!alreadyStoppedInSink) {
-                sinkToStop = activeBinding?.audioSink
+            val faultBinding = bindings[bindingId] ?: return
+            val isOverload = event is SeparationPlaybackEvent.OverloadAutoDisabled
+            val hasOtherActiveBinding = allowSecondaryIsolation &&
+                bindingId != primaryBindingId &&
+                bindings.values.any { other ->
+                    other.id != bindingId &&
+                        !other.closed &&
+                        isPipelineActivePhase(other.phase)
+                }
+
+            if (hasOtherActiveBinding) {
+                // During a temporary multi-deck overlap (e.g., crossfade), shed load on the
+                // secondary deck first instead of disabling separation globally on the primary deck.
+                faultBinding.degradedForOverlap = true
+                faultBinding.cachedLoadPercent = null
+                faultBinding.overloadTracker?.clearOverloadStreaks()
+                if (!alreadyStoppedInSink) {
+                    sinksToStop = listOfNotNull(faultBinding.audioSink)
+                }
+                syncPublishedPerformanceLoadLocked()
+                publishStateLocked()
+            } else if (isOverload && allowSecondaryIsolation && isOverloadAutoDisableSuppressed()) {
+                // Why suppress global overload auto-disable during multi-deck overlap and its
+                // post-overlap grace window: crossfades transiently double worker-thread load and
+                // add dual-decode/tempo-sync overhead, so slower devices that run steady-state
+                // single-deck separation cleanly should not be forced off globally. Brief dry
+                // bleed during transitions is acceptable; shed secondary decks first and keep
+                // global separation enabled until the post-overlap grace window expires.
+                faultBinding.overloadTracker?.clearOverloadStreaks()
+                val shed = shedSecondaryOverlappingBindingsLocked()
+                sinksToStop = if (alreadyStoppedInSink) {
+                    shed.filter { it !== faultBinding.audioSink }
+                } else {
+                    shed
+                }
+                if (alreadyStoppedInSink &&
+                    !faultBinding.degradedForOverlap &&
+                    userEnabled &&
+                    activeExternalBlocks.isEmpty()
+                ) {
+                    // Close the rare race where the sink stopped itself right as a new overlap began.
+                    sinkToRearm = faultBinding.audioSink
+                    rearmBlend = liveBlend
+                }
+                if (shed.isNotEmpty()) {
+                    syncPublishedPerformanceLoadLocked()
+                    publishStateLocked()
+                }
+            } else {
+                if (faultEmittedForCurrentActivation) return
+                val wasActive = userEnabled || bindings.values.any { it.isOffloadBlocked }
+                faultEmittedForCurrentActivation = true
+                userEnabled = false
+                sinksToStop = bindings.values.mapNotNull { b ->
+                    b.degradedForOverlap = false
+                    b.cachedLoadPercent = null
+                    if (alreadyStoppedInSink && b.id == bindingId) null else b.audioSink
+                }
+                shouldEmitEvent = wasActive
+                clearPublishedPerformanceLoadLocked()
+                publishStateLocked()
             }
-            shouldEmitEvent = wasActive
-            clearPerformanceLoadLocked(clearCached = true)
-            publishStateLocked()
         }
 
-        sinkToStop?.forceDisableImmediately()
+        for (sink in sinksToStop) {
+            sink.forceDisableImmediately()
+        }
+        sinkToRearm?.setSeparationEnabled(enabled = true, blend = rearmBlend)
         if (shouldEmitEvent) {
             _playbackEvents.tryEmit(event)
         }
@@ -763,30 +1165,34 @@ class PlaybackSeparationCoordinator internal constructor(
 
     private fun handlePerformanceLoadUpdated(bindingId: Long, loadPercent: Int?) {
         synchronized(stateLock) {
-            if (activeBinding?.id != bindingId) return
+            val binding = bindings[bindingId] ?: return
             if (loadPercent == null) {
-                val changed = publishedPerformanceLoadPercent != null
-                clearPerformanceLoadLocked(clearCached = true)
+                binding.cachedLoadPercent = null
+                val changed = syncPublishedPerformanceLoadLocked()
                 if (changed) {
                     publishStateLocked()
                 }
                 return
             }
 
-            when (latestPhase) {
+            when (binding.phase) {
                 SeparationSessionPhase.PREFILLING -> {
-                    cachedPerformanceLoadPercent = loadPercent
+                    binding.cachedLoadPercent = loadPercent
                 }
 
                 SeparationSessionPhase.RUNNING_WET -> {
-                    cachedPerformanceLoadPercent = loadPercent
-                    if (!latestIsPlaying) return
+                    binding.cachedLoadPercent = loadPercent
+                    val primary = primaryBindingLocked()
+                    if (primary == null || primary.phase != SeparationSessionPhase.RUNNING_WET || !primary.isPlaying) {
+                        return
+                    }
+                    val aggregate = computeAggregateLoadLocked() ?: return
                     val nowMs = clockMs()
                     val firstReading = publishedPerformanceLoadPercent == null
                     val intervalElapsed = lastPerformanceLoadPublishMs == Long.MIN_VALUE ||
                         (nowMs - lastPerformanceLoadPublishMs) >= DEFAULT_PERFORMANCE_LOAD_PUBLISH_INTERVAL_MS
-                    if (firstReading || (loadPercent != publishedPerformanceLoadPercent && intervalElapsed)) {
-                        publishedPerformanceLoadPercent = loadPercent
+                    if (firstReading || (aggregate != publishedPerformanceLoadPercent && intervalElapsed)) {
+                        publishedPerformanceLoadPercent = aggregate
                         lastPerformanceLoadPublishMs = nowMs
                         publishStateLocked()
                     }
@@ -797,59 +1203,106 @@ class PlaybackSeparationCoordinator internal constructor(
         }
     }
 
-    private fun syncPerformanceLoadForPhaseLocked(phase: SeparationSessionPhase) {
-        when (phase) {
+    private fun syncPublishedPerformanceLoadLocked(forceImmediateOnResume: Boolean = false): Boolean {
+        val before = publishedPerformanceLoadPercent
+        val primary = primaryBindingLocked()
+        when (primary?.phase) {
             SeparationSessionPhase.RUNNING_WET -> {
-                if (!latestIsPlaying) {
-                    clearPerformanceLoadLocked(clearCached = false)
+                if (!primary.isPlaying) {
+                    clearPublishedPerformanceLoadLocked()
                 } else {
-                    val cached = cachedPerformanceLoadPercent
-                    if (publishedPerformanceLoadPercent == null && cached != null) {
-                        publishedPerformanceLoadPercent = cached
-                        lastPerformanceLoadPublishMs = clockMs()
+                    val aggregate = computeAggregateLoadLocked()
+                    if (aggregate != null && (publishedPerformanceLoadPercent == null || forceImmediateOnResume)) {
+                        publishedPerformanceLoadPercent = aggregate
+                        lastPerformanceLoadPublishMs = if (forceImmediateOnResume) Long.MIN_VALUE else clockMs()
+                    } else if (aggregate == null) {
+                        clearPublishedPerformanceLoadLocked()
                     }
                 }
             }
 
             SeparationSessionPhase.PREFILLING -> {
-                publishedPerformanceLoadPercent = null
-                lastPerformanceLoadPublishMs = Long.MIN_VALUE
+                clearPublishedPerformanceLoadLocked()
             }
 
-            SeparationSessionPhase.IDLE,
-            SeparationSessionPhase.LOADING_MODEL,
-            SeparationSessionPhase.GRACE_UNITY,
-            SeparationSessionPhase.BYPASS_UNSUPPORTED,
-            SeparationSessionPhase.DEGRADED,
-            -> clearPerformanceLoadLocked(clearCached = true)
+            else -> {
+                clearPublishedPerformanceLoadLocked()
+            }
         }
+        return publishedPerformanceLoadPercent != before
     }
 
-    private fun clearPerformanceLoadLocked(clearCached: Boolean) {
-        if (clearCached) {
-            cachedPerformanceLoadPercent = null
+    private fun computeAggregateLoadLocked(): Int? {
+        var total = 0
+        var any = false
+        for (binding in bindings.values) {
+            if (!binding.closed &&
+                binding.phase == SeparationSessionPhase.RUNNING_WET &&
+                binding.isPlaying
+            ) {
+                val load = binding.cachedLoadPercent
+                if (load != null) {
+                    total += load
+                    any = true
+                }
+            }
         }
+        return if (any) total else null
+    }
+
+    private fun clearPublishedPerformanceLoadLocked() {
         publishedPerformanceLoadPercent = null
         lastPerformanceLoadPublishMs = Long.MIN_VALUE
     }
 
+    private fun resetAllBindingTelemetryLocked() {
+        for (binding in bindings.values) {
+            binding.phase = SeparationSessionPhase.IDLE
+            binding.unsupportedReason = null
+            binding.unsupportedNoticeEmittedAsPrimary = false
+            binding.isOffloadBlocked = false
+            binding.cachedLoadPercent = null
+            binding.degradedForOverlap = false
+        }
+        clearPublishedPerformanceLoadLocked()
+    }
+
+    private fun primaryBindingLocked(): ManagedBinding? {
+        return primaryBindingId?.let { bindings[it] } ?: bindings.values.lastOrNull()
+    }
+
+    private fun selectFallbackPrimaryIdLocked(): Long? {
+        return bindings.values.firstOrNull { !it.closed && it.isPlaying }?.id
+            ?: bindings.values.lastOrNull { !it.closed }?.id
+    }
+
     private fun publishStateLocked() {
+        val primary = primaryBindingLocked()
+        val anyOffloadBlocked = bindings.values.any { !it.closed && it.isOffloadBlocked }
+        val blockSnapshot = activeExternalBlocks.toSet()
         val current = PlaybackSeparationSnapshot(
             userEnabled = userEnabled,
-            isPlaying = latestIsPlaying,
-            sessionPhase = latestPhase,
-            unsupportedReason = latestUnsupportedReason,
+            isPlaying = primary?.isPlaying ?: false,
+            sessionPhase = primary?.phase ?: SeparationSessionPhase.IDLE,
+            unsupportedReason = primary?.unsupportedReason,
             performanceLoadPercent = publishedPerformanceLoadPercent,
             savedBlend = savedBlend,
             liveBlend = liveBlend,
-            bitPerfectBlocked = bitPerfectBlocked,
-            isAudioOffloadBlocked = latestOffloadBlocked,
+            isAudioOffloadBlocked = anyOffloadBlocked,
+            externalBlockReasons = blockSnapshot,
         )
         _snapshot.value = current
-        _isAudioOffloadBlocked.value = latestOffloadBlocked
+        _isAudioOffloadBlocked.value = anyOffloadBlocked
     }
 
     companion object {
         const val DEFAULT_PERFORMANCE_LOAD_PUBLISH_INTERVAL_MS: Long = 350L
+
+        /**
+         * Extra grace period after concurrent multi-deck playback ends during which global overload
+         * auto-disable stays suppressed so slower devices can drain queued worker blocks and settle
+         * CPU/tempo-sync contention before single-deck overload enforcement resumes.
+         */
+        const val DEFAULT_POST_OVERLAP_OVERLOAD_GRACE_MS: Long = 4_000L
     }
 }

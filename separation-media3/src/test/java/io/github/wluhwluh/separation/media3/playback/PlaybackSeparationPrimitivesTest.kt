@@ -489,9 +489,99 @@ class PlaybackSeparationPrimitivesTest {
         }
         assertEquals(DownstreamLatencyCalibrator.ThrottleTier.NORMAL_150MS, cal.throttleTier)
 
-        // diffWallUs = 120 ms vs calibratedDownstream = 100 ms -> estimated inner queue = 20 ms (< 30 ms).
-        assertFalse(cal.shouldThrottle(1_000_000L + 120_000L, firstPtsUs, 1_000_000L, 1.0f, isPlaying = true))
+        // Single and burst readings inside the 100 ms sample spacing allow writes without escalating.
+        assertFalse(cal.shouldThrottle(1_000_000L + 120_000L, firstPtsUs, 1_000_000L, 1.0f, isPlaying = true, nowWallUs = 1_000_000L))
+        assertFalse(cal.shouldThrottle(1_000_000L + 120_000L, firstPtsUs, 1_000_000L, 1.0f, isPlaying = true, nowWallUs = 1_020_000L))
+        assertFalse(cal.shouldThrottle(1_000_000L + 120_000L, firstPtsUs, 1_000_000L, 1.0f, isPlaying = true, nowWallUs = 1_080_000L))
+        assertEquals(DownstreamLatencyCalibrator.ThrottleTier.NORMAL_150MS, cal.throttleTier)
+
+        // A second spaced low-headroom reading still waits for confirmation, and a healthy reading resets the streak.
+        assertFalse(cal.shouldThrottle(1_000_000L + 120_000L, firstPtsUs, 1_000_000L, 1.0f, isPlaying = true, nowWallUs = 1_100_000L))
+        assertEquals(DownstreamLatencyCalibrator.ThrottleTier.NORMAL_150MS, cal.throttleTier)
+        assertTrue(cal.shouldThrottle(1_000_000L + 300_000L, firstPtsUs, 1_000_000L, 1.0f, isPlaying = true, nowWallUs = 1_150_000L))
+        assertFalse(cal.shouldThrottle(1_000_000L + 120_000L, firstPtsUs, 1_000_000L, 1.0f, isPlaying = true, nowWallUs = 1_300_000L))
+        assertEquals(DownstreamLatencyCalibrator.ThrottleTier.NORMAL_150MS, cal.throttleTier)
+
+        // Three consecutive spaced low-headroom readings escalate NORMAL_150MS -> RELAXED_250MS.
+        assertFalse(cal.shouldThrottle(1_000_000L + 120_000L, firstPtsUs, 1_000_000L, 1.0f, isPlaying = true, nowWallUs = 1_400_000L))
+        assertEquals(DownstreamLatencyCalibrator.ThrottleTier.NORMAL_150MS, cal.throttleTier)
+        assertFalse(cal.shouldThrottle(1_000_000L + 120_000L, firstPtsUs, 1_000_000L, 1.0f, isPlaying = true, nowWallUs = 1_500_000L))
         assertEquals(DownstreamLatencyCalibrator.ThrottleTier.RELAXED_250MS, cal.throttleTier)
+
+        // Next escalation requires three fresh spaced readings; UNTHROTTLED clears calibration flags.
+        assertFalse(cal.shouldThrottle(1_000_000L + 120_000L, firstPtsUs, 1_000_000L, 1.0f, isPlaying = true, nowWallUs = 1_600_000L))
+        assertFalse(cal.shouldThrottle(1_000_000L + 120_000L, firstPtsUs, 1_000_000L, 1.0f, isPlaying = true, nowWallUs = 1_700_000L))
+        assertEquals(DownstreamLatencyCalibrator.ThrottleTier.RELAXED_250MS, cal.throttleTier)
+        assertFalse(cal.shouldThrottle(1_000_000L + 120_000L, firstPtsUs, 1_000_000L, 1.0f, isPlaying = true, nowWallUs = 1_800_000L))
+        assertEquals(DownstreamLatencyCalibrator.ThrottleTier.UNTHROTTLED, cal.throttleTier)
+        assertFalse(cal.isCalibrated)
+        assertFalse(cal.isCalibrationArmed)
+    }
+
+    @Test
+    fun calibratorResetsTierOnFormatChangeAndRecoversWithBackoff() {
+        val cal = DownstreamLatencyCalibrator()
+        val innerBufUs = 500_000L
+        val firstPtsUs = 0L
+
+        fun lockAt(startWallUs: Long) {
+            for (i in 0 until 4) {
+                cal.onInnerBufferFull(
+                    lastWrittenEndPtsUs = 500_000L + innerBufUs + 100_000L,
+                    firstWrittenPtsUs = firstPtsUs,
+                    innerPosUs = 500_000L,
+                    innerBufferSizeUs = innerBufUs,
+                    playbackSpeed = 1.0f,
+                    isPlaying = true,
+                    nowWallUs = startWallUs + i * 200_000L,
+                )
+            }
+            assertTrue(cal.isCalibrated)
+        }
+
+        lockAt(0L)
+        repeat(3) { cal.onUnderrun() }
+        assertEquals(DownstreamLatencyCalibrator.ThrottleTier.UNTHROTTLED, cal.throttleTier)
+        assertEquals(3, cal.underrunCount)
+
+        // Same-format stream reset keeps the tier and underrun count.
+        cal.onStreamReset()
+        assertEquals(DownstreamLatencyCalibrator.ThrottleTier.UNTHROTTLED, cal.throttleTier)
+        assertEquals(3, cal.underrunCount)
+
+        // Pause does not count toward recovery; 30 s of advancing playback steps UNTHROTTLED -> RELAXED_250MS.
+        assertFalse(cal.shouldThrottle(1_500_000L, firstPtsUs, 500_000L, 1.0f, isPlaying = true, nowWallUs = 10_000_000L))
+        assertFalse(cal.shouldThrottle(1_500_000L, firstPtsUs, 500_000L, 1.0f, isPlaying = false, nowWallUs = 35_000_000L))
+        assertFalse(cal.shouldThrottle(1_500_000L, firstPtsUs, 500_000L, 1.0f, isPlaying = true, nowWallUs = 40_000_000L))
+        assertEquals(DownstreamLatencyCalibrator.ThrottleTier.UNTHROTTLED, cal.throttleTier)
+        assertFalse(cal.shouldThrottle(1_500_000L, firstPtsUs, 500_000L, 1.0f, isPlaying = true, nowWallUs = 70_000_000L))
+        assertEquals(DownstreamLatencyCalibrator.ThrottleTier.RELAXED_250MS, cal.throttleTier)
+        assertTrue("Leaving UNTHROTTLED must re-arm calibration", cal.isCalibrationArmed)
+
+        // Escalating again after a recovery doubles the next recovery window (30 s -> 60 s).
+        cal.onUnderrun()
+        assertEquals(DownstreamLatencyCalibrator.ThrottleTier.UNTHROTTLED, cal.throttleTier)
+        assertFalse(cal.shouldThrottle(1_500_000L, firstPtsUs, 500_000L, 1.0f, isPlaying = true, nowWallUs = 80_000_000L))
+        assertFalse(cal.shouldThrottle(1_500_000L, firstPtsUs, 500_000L, 1.0f, isPlaying = true, nowWallUs = 110_000_000L))
+        assertEquals(DownstreamLatencyCalibrator.ThrottleTier.UNTHROTTLED, cal.throttleTier)
+        assertFalse(cal.shouldThrottle(1_500_000L, firstPtsUs, 500_000L, 1.0f, isPlaying = true, nowWallUs = 140_000_000L))
+        assertEquals(DownstreamLatencyCalibrator.ThrottleTier.RELAXED_250MS, cal.throttleTier)
+
+        // Re-lock and confirm another clean 60 s steps RELAXED_250MS -> NORMAL_150MS.
+        lockAt(141_000_000L)
+        assertTrue(cal.shouldThrottle(1_000_000L + 400_000L, firstPtsUs, 1_000_000L, 1.0f, isPlaying = true, nowWallUs = 142_000_000L))
+        assertEquals(DownstreamLatencyCalibrator.ThrottleTier.RELAXED_250MS, cal.throttleTier)
+        assertTrue(cal.shouldThrottle(1_000_000L + 400_000L, firstPtsUs, 1_000_000L, 1.0f, isPlaying = true, nowWallUs = 202_000_000L))
+        assertEquals(DownstreamLatencyCalibrator.ThrottleTier.NORMAL_150MS, cal.throttleTier)
+
+        // Format change (e.g. 5.1 -> stereo) clears tier, underrun count, and recovery backoff.
+        repeat(3) { cal.onUnderrun() }
+        assertEquals(DownstreamLatencyCalibrator.ThrottleTier.UNTHROTTLED, cal.throttleTier)
+        cal.onFormatChanged()
+        assertEquals(DownstreamLatencyCalibrator.ThrottleTier.NORMAL_150MS, cal.throttleTier)
+        assertEquals(0, cal.underrunCount)
+        assertTrue(cal.isCalibrationArmed)
+        assertFalse(cal.isCalibrated)
     }
 
     // -------------------------------------------------------------------------
@@ -586,6 +676,45 @@ class PlaybackSeparationPrimitivesTest {
         assertEquals(125, tracker.smoothedLoadPercent)
     }
 
+    @Test
+    fun overloadTrackerClearsStreaksOnSuppressionExitWhileKeepingWarmupAndLoad() {
+        var suppressed = false
+        val tracker = SeparationOverloadTracker(
+            warmupBlocks = 2,
+            isOverloadSuppressed = { suppressed },
+        )
+        val budget = SeparationOverloadTracker.effectiveBlockBudgetMs(1.0f)
+        val fast = BlockProcessMetrics(elapsedMs = 20.0, budgetMs = budget, rtf = 0.2, pairCount = 1, nonFiniteRecovered = false)
+        val slow = BlockProcessMetrics(elapsedMs = 150.0, budgetMs = budget, rtf = 1.6, pairCount = 1, nonFiniteRecovered = false)
+
+        repeat(2) { assertFalse(tracker.recordBlock(fast)) }
+        assertTrue(tracker.isWarmupComplete)
+
+        // Accumulate partial streaks (4 < 5) while overlap/grace suppression is active.
+        suppressed = true
+        repeat(4) { assertFalse(tracker.recordBlock(slow)) }
+        repeat(4) { assertFalse(tracker.recordWetUnderrun()) }
+        assertEquals(4, tracker.consecutiveOverloadCount)
+        assertTrue((tracker.smoothedLoadPercent ?: 0) > 0)
+
+        // Leaving suppression must discard prior streaks so a full fresh K=5 run is required,
+        // without resetting warmup completion or smoothed load telemetry.
+        suppressed = false
+        assertFalse(tracker.recordBlock(slow))
+        assertEquals(1, tracker.consecutiveOverloadCount)
+        assertTrue(tracker.isWarmupComplete)
+        assertTrue((tracker.smoothedLoadPercent ?: 0) > 0)
+
+        repeat(3) { assertFalse(tracker.recordBlock(slow)) }
+        assertTrue(tracker.recordBlock(slow))
+        assertEquals(5, tracker.consecutiveOverloadCount)
+
+        tracker.clearOverloadStreaks()
+        assertEquals(0, tracker.consecutiveOverloadCount)
+        assertTrue(tracker.isWarmupComplete)
+        assertTrue((tracker.smoothedLoadPercent ?: 0) > 0)
+    }
+
     // -------------------------------------------------------------------------
     // OpusHeadParser
     // -------------------------------------------------------------------------
@@ -614,5 +743,94 @@ class PlaybackSeparationPrimitivesTest {
         assertNull(OpusHeadParser.parseChannelMappingFamily("NotOpusHead123456789".toByteArray(Charsets.US_ASCII)))
         assertFalse(OpusHeadParser.isOpusAmbisonics("audio/opus", emptyList()))
         assertFalse(OpusHeadParser.isOpusAmbisonics("audio/opus", null))
+    }
+
+    @Test
+    fun calibratorAbsorbsContinuousAutoMixMicroStepsAndRecalibratesAtUnityOrLargeDrift() {
+        val cal = DownstreamLatencyCalibrator()
+        var nowWallUs = 1_000_000L
+        cal.onPlaybackSpeedChanged(previousSpeed = 1.0f, newSpeed = 1.04f)
+        cal.onInnerBufferFull(
+            lastWrittenEndPtsUs = 1_200_000L,
+            firstWrittenPtsUs = 0L,
+            innerPosUs = 600_000L,
+            innerBufferSizeUs = 250_000L,
+            playbackSpeed = 1.04f,
+            isPlaying = true,
+            nowWallUs = nowWallUs,
+        )
+        nowWallUs += 400_000L
+        repeat(4) { step ->
+            cal.onInnerBufferFull(
+                lastWrittenEndPtsUs = 1_200_000L + step * 250_000L,
+                firstWrittenPtsUs = 0L,
+                innerPosUs = 600_000L + step * 250_000L,
+                innerBufferSizeUs = 250_000L,
+                playbackSpeed = 1.04f,
+                isPlaying = true,
+                nowWallUs = nowWallUs + step * 250_000L,
+            )
+        }
+        assertTrue("Calibrator should lock at 1.04x", cal.isCalibrated)
+
+        // Simulate 16 ms AutoMix ramp from 1.040x -> 1.002x in 0.002x micro-steps: must NOT reset calibration.
+        var prev = 1.04f
+        var s = 1.038f
+        while (s >= 1.002f) {
+            assertFalse("Micro-step $prev -> $s must not reset calibration", cal.onPlaybackSpeedChanged(prev, s))
+            assertTrue("Calibration must remain locked across micro-step $s", cal.isCalibrated)
+            prev = s
+            s -= 0.002f
+        }
+
+        // Crossing back to 1.0x (Sonic bypass boundary) triggers a single clean recalibration.
+        assertTrue(cal.onPlaybackSpeedChanged(prev, 1.0f))
+        assertFalse(cal.isCalibrated)
+        assertTrue(cal.isCalibrationArmed)
+
+        // Re-lock at 1.0x, then jump by >= 5% (1.0x -> 1.5x) and verify recalibration triggers.
+        nowWallUs += 2_000_000L
+        cal.onInnerBufferFull(2_000_000L, 0L, 1_400_000L, 250_000L, 1.0f, true, nowWallUs)
+        nowWallUs += 400_000L
+        repeat(4) { step ->
+            cal.onInnerBufferFull(
+                2_000_000L + step * 250_000L,
+                0L,
+                1_400_000L + step * 250_000L,
+                250_000L,
+                1.0f,
+                true,
+                nowWallUs + step * 250_000L,
+            )
+        }
+        assertTrue(cal.isCalibrated)
+        assertTrue(cal.onPlaybackSpeedChanged(1.0f, 1.5f))
+        assertFalse(cal.isCalibrated)
+    }
+
+    @Test
+    fun wetStemRingBufferFreeFramesRespectsRetainedTail() {
+        val ring = WetStemRingBuffer()
+        ring.configure(
+            channelCount = 2,
+            capacityFrames = 100,
+            generation = 1L,
+            startFrame = 0L,
+            retainedTailFrames = 40,
+        )
+        assertEquals(100, ring.unreadCapacityFrames())
+        assertEquals(140, ring.freeFrames(1L))
+        assertEquals(0, ring.freeFrames(99L))
+
+        val vocal = FloatArray(60 * 2) { 0.25f }
+        val accomp = FloatArray(60 * 2) { 0.75f }
+        assertEquals(WetStemRingBuffer.WriteStatus.WRITTEN, ring.writeStems(1L, vocal, accomp, 60))
+        assertEquals(80, ring.freeFrames(1L))
+
+        // Reading 50 frames retains 40 behind readCursor (oldestProtected = 10), so occupied = 60 - 10 = 50, free = 90.
+        val outV = FloatArray(50 * 2)
+        val outA = FloatArray(50 * 2)
+        assertEquals(50, ring.readStems(1L, 0L, 50, outV, outA, advanceReadCursor = true))
+        assertEquals(90, ring.freeFrames(1L))
     }
 }

@@ -11,6 +11,7 @@ import kotlin.math.roundToInt
 internal class SeparationOverloadTracker(
     private val consecutiveLimit: Int = DEFAULT_CONSECUTIVE_LIMIT,
     private val warmupBlocks: Int = DEFAULT_WARMUP_BLOCKS,
+    private val isOverloadSuppressed: () -> Boolean = { false },
 ) {
     init {
         require(consecutiveLimit > 0) { "consecutiveLimit must be > 0, got $consecutiveLimit" }
@@ -20,6 +21,7 @@ internal class SeparationOverloadTracker(
     private var processedBlockCount: Int = 0
     private var consecutiveSlowBlockCount: Int = 0
     private var consecutiveWetUnderrunCount: Int = 0
+    private var wasOverloadSuppressed: Boolean = false
     private var emaLoadPercent: Double = Double.NaN
 
     @Volatile
@@ -48,6 +50,7 @@ internal class SeparationOverloadTracker(
      */
     @Synchronized
     fun recordBlock(metrics: BlockProcessMetrics, playbackSpeed: Float = 1.0f): Boolean {
+        syncSuppressionBoundaryLocked()
         val budgetMs = effectiveBlockBudgetMs(playbackSpeed)
         lastEffectiveBudgetMs = budgetMs
         lastElapsedMs = metrics.elapsedMs
@@ -72,6 +75,7 @@ internal class SeparationOverloadTracker(
      */
     @Synchronized
     fun recordWetUnderrun(playbackSpeed: Float = 1.0f): Boolean {
+        syncSuppressionBoundaryLocked()
         if (!isWarmupComplete) return false
         lastEffectiveBudgetMs = effectiveBlockBudgetMs(playbackSpeed)
         consecutiveWetUnderrunCount++
@@ -89,18 +93,40 @@ internal class SeparationOverloadTracker(
         consecutiveOverloadCount = consecutiveSlowBlockCount
     }
 
+    /** Clears consecutive overload streaks without losing warmup state or smoothed load telemetry. */
+    @Synchronized
+    fun clearOverloadStreaks() {
+        clearOverloadStreaksLocked()
+    }
+
     /** Resets all counters and smoothed load estimates on format switch or session restart. */
     @Synchronized
     fun reset() {
         processedBlockCount = 0
         isWarmupComplete = (warmupBlocks == 0)
-        consecutiveSlowBlockCount = 0
-        consecutiveWetUnderrunCount = 0
-        consecutiveOverloadCount = 0
+        clearOverloadStreaksLocked()
+        wasOverloadSuppressed = false
         lastEffectiveBudgetMs = NOMINAL_BLOCK_DURATION_MS
         lastElapsedMs = 0.0
         emaLoadPercent = Double.NaN
         smoothedLoadPercent = null
+    }
+
+    private fun syncSuppressionBoundaryLocked() {
+        val suppressed = isOverloadSuppressed()
+        if (wasOverloadSuppressed && !suppressed) {
+            // Why reset on exit: discard partial or full slow-block/underrun streaks gathered
+            // during an overlapping crossfade or its post-overlap grace window so single-deck
+            // auto-disable requires a full fresh K-block run after the transition settles.
+            clearOverloadStreaksLocked()
+        }
+        wasOverloadSuppressed = suppressed
+    }
+
+    private fun clearOverloadStreaksLocked() {
+        consecutiveSlowBlockCount = 0
+        consecutiveWetUnderrunCount = 0
+        consecutiveOverloadCount = 0
     }
 
     private fun updateSmoothedLoadPercentLocked(elapsedMs: Double, budgetMs: Double) {

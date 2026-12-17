@@ -1,5 +1,8 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 plugins {
-    alias(libs.plugins.android.library)
+    // Inherit the version resolved by the root build so composite-build AGP overrides apply once.
+    id("com.android.library")
     id("maven-publish")
 }
 
@@ -55,6 +58,11 @@ android {
         }
     }
 
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
     lint {
         abortOnError = true
     }
@@ -62,6 +70,7 @@ android {
 
 kotlin {
     compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
         optIn.add("kotlin.RequiresOptIn")
     }
     jvmToolchain(21)

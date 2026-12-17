@@ -210,18 +210,6 @@ class PlaybackSeparationDeviceTest {
         }
     }
 
-    private class ObservingHooksWrapper(
-        private val delegate: PlaybackSeparationCoordinator,
-    ) : SourceSeparationPlaybackHooks by delegate {
-        val observingInnerRef = AtomicReference<ObservingInnerSink?>(null)
-
-        override fun wrapAudioSink(delegate: AudioSink): AudioSink {
-            val spy = ObservingInnerSink(delegate)
-            observingInnerRef.set(spy)
-            return this.delegate.wrapAudioSink(spy)
-        }
-    }
-
     private class DevicePlaybackHarness(
         val abi: String,
         val routeSummary: String,
@@ -924,7 +912,8 @@ class PlaybackSeparationDeviceTest {
             runtimeProvider = provider,
             modelRepository = repository,
         )
-        val hooksWrapper = ObservingHooksWrapper(coordinator)
+        val binding = coordinator.createBinding(isPrimary = true)
+        val observingInnerRef = AtomicReference<ObservingInnerSink?>(null)
         val playerThread = HandlerThread("Media3-DeviceTestPlayer", Process.THREAD_PRIORITY_AUDIO).apply {
             start()
         }
@@ -935,7 +924,7 @@ class PlaybackSeparationDeviceTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
         val player = withContext(Dispatchers.Main) {
-            val trackSelector = coordinator.createTrackSelector(context)
+            val trackSelector = binding.createTrackSelector(context)
             val renderersFactory = object : DefaultRenderersFactory(context) {
                 override fun buildAudioSink(
                     context: Context,
@@ -946,7 +935,9 @@ class PlaybackSeparationDeviceTest {
                         .setEnableFloatOutput(enableFloatOutputParam || enableFloatOutput)
                         .setEnableAudioOutputPlaybackParameters(enableAudioOutputPlaybackParams)
                         .build()
-                    return hooksWrapper.wrapAudioSink(baseSink)
+                    val spy = ObservingInnerSink(baseSink)
+                    observingInnerRef.set(spy)
+                    return binding.wrapAudioSink(spy)
                 }
             }
                 .setEnableAudioFloatOutput(enableFloatOutput)
@@ -965,11 +956,11 @@ class PlaybackSeparationDeviceTest {
                 .setPlaybackLooper(playerThread.looper)
                 .build()
 
-            hooksWrapper.attachPlayer(built)
+            binding.attachPlayer(built)
             built.addListener(object : Player.Listener {
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                     mediaItem?.mediaId?.takeIf { it.isNotEmpty() }?.let { id ->
-                        hooksWrapper.observingInnerRef.get()?.flushCount?.get()?.let { flushes ->
+                        observingInnerRef.get()?.flushCount?.get()?.let { flushes ->
                             flushesAtTransition[id] = flushes
                         }
                         mediaItemTransitions.add(id)
@@ -1010,7 +1001,7 @@ class PlaybackSeparationDeviceTest {
             built
         }
 
-        val observingInner = checkNotNull(hooksWrapper.observingInnerRef.get()) {
+        val observingInner = checkNotNull(observingInnerRef.get()) {
             "DefaultRenderersFactory must invoke wrapAudioSink()"
         }
         Log.i(TAG, "Harness ready: abi=$abi route=[$routeSummary] floatOutput=$enableFloatOutput")

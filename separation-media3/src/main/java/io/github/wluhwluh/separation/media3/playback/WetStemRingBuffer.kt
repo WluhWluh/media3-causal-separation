@@ -136,6 +136,22 @@ internal class WetStemRingBuffer {
     }
 
     /**
+     * Returns how many additional frames can currently be written for [generation] without
+     * overwriting unread frames or the retained consumed tail, or `0` if [generation] is stale.
+     */
+    fun freeFrames(generation: Long): Int = synchronized(lock) {
+        if (generation != activeGeneration || channelCount <= 0 || capacityFrames <= 0) return 0
+        val oldestProtected = oldestRetainedFrameLocked()
+        val occupied = (writeCursorFrame - oldestProtected).coerceIn(0L, capacityFrames.toLong()).toInt()
+        (capacityFrames - occupied).coerceAtLeast(0)
+    }
+
+    /** Returns the configured unread producer lead capacity excluding [retainedTailFrames]. */
+    fun unreadCapacityFrames(): Int = synchronized(lock) {
+        (capacityFrames - retainedTailFrames).coerceAtLeast(0)
+    }
+
+    /**
      * Returns whether the entire half-open frame range `[startFrame, endFrameExclusive)` is still
      * physically retained for [generation] (including consumed frames inside the retained tail).
      */

@@ -11,6 +11,13 @@ interface SourceSeparationInferenceSession : AutoCloseable {
      */
     fun configurePairCount(pairCount: Int)
 
+    /**
+     * Grows the inference slot pool to at least [minPairCount] (`1..24`) without clearing existing
+     * slots' recurrent caches, allowing concurrent streams to allocate new slots while active slots
+     * stay warm.
+     */
+    fun ensurePairCapacity(minPairCount: Int)
+
     /** Must be called sequentially on the same worker thread that created this session. */
     fun runPair(
         pairIndex: Int,

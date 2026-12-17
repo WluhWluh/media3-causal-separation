@@ -32,6 +32,7 @@ class NativeCpuInferenceSessionTest {
         var lastNumThreads: Int = -1
         var lastCreateThread: Thread? = null
         val configureHistory = mutableListOf<Int>()
+        val ensureCapacityHistory = mutableListOf<Int>()
         var destroyCalls = 0
         private var nextHandle = 100L
         private val openHandles = mutableMapOf<Long, MutableList<SlotState>>()
@@ -53,6 +54,14 @@ class NativeCpuInferenceSessionTest {
             configureHistory += pairCount
             slots.clear()
             repeat(pairCount) { slots.add(SlotState()) }
+        }
+
+        override fun ensurePairCapacity(handle: Long, minPairCount: Int) {
+            val slots = requireNotNull(openHandles[handle]) { "Invalid handle $handle" }
+            ensureCapacityHistory += minPairCount
+            while (slots.size < minPairCount) {
+                slots.add(SlotState())
+            }
         }
 
         override fun runPair(
@@ -247,6 +256,25 @@ class NativeCpuInferenceSessionTest {
         assertEquals(1, session.activePairCount)
         assertEquals(listOf(6, 24, 1), bridge.configureHistory)
 
+        // ensurePairCapacity grows non-destructively while keeping warm slot caches intact.
+        packed[0] = 42f
+        session.runPair(0, packed, env, vocal)
+        assertEquals(42f, vocal[0], 1e-5f)
+        session.ensurePairCapacity(1)
+        assertTrue("No-op ensurePairCapacity(1) must skip JNI call", bridge.ensureCapacityHistory.isEmpty())
+        session.ensurePairCapacity(3)
+        assertEquals(3, session.activePairCount)
+        assertEquals(listOf(3), bridge.ensureCapacityHistory)
+        session.ensurePairCapacity(2)
+        assertEquals(3, session.activePairCount)
+        assertEquals(listOf(3), bridge.ensureCapacityHistory)
+        packed[0] = 8f
+        session.runPair(0, packed, env, vocal)
+        assertEquals("Warm slot 0 cache must survive ensurePairCapacity", 50f, vocal[0], 1e-5f)
+        packed[0] = 3f
+        session.runPair(2, packed, env, vocal)
+        assertEquals("Newly allocated slot 2 must start clean", 3f, vocal[0], 1e-5f)
+
         // Idempotent close destroys native handle once; post-close calls fail fast.
         session.close()
         session.close()
@@ -273,6 +301,14 @@ class NativeCpuInferenceSessionTest {
                     threw = true
                 }
                 assertTrue("Expected pairCount=$badCount to fail", threw)
+
+                var threwEnsure = false
+                try {
+                    session.ensurePairCapacity(badCount)
+                } catch (_: IllegalArgumentException) {
+                    threwEnsure = true
+                }
+                assertTrue("Expected ensurePairCapacity($badCount) to fail", threwEnsure)
             }
 
             val packed = FloatArray(NativeCpuInferenceSession.PACKED_FLOAT_COUNT)

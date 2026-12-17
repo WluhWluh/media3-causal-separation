@@ -1,7 +1,5 @@
 package io.github.wluhwluh.separation.media3.playback
 
-import io.github.wluhwluh.separation.core.runtime.SourceSeparationInferenceSession
-import io.github.wluhwluh.separation.core.runtime.SourceSeparationRuntimeProvider
 import android.net.Uri
 import io.github.wluhwluh.separation.core.model.CausalBand5ModelContract
 import io.github.wluhwluh.separation.core.model.HashMatchStatus
@@ -13,6 +11,8 @@ import io.github.wluhwluh.separation.core.model.SeparationAudioFormat
 import io.github.wluhwluh.separation.core.model.SessionCreationException
 import io.github.wluhwluh.separation.core.model.SessionCreationFailureReason
 import io.github.wluhwluh.separation.core.repository.SourceSeparationModelRepository
+import io.github.wluhwluh.separation.core.runtime.SourceSeparationInferenceSession
+import io.github.wluhwluh.separation.core.runtime.SourceSeparationRuntimeProvider
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.junit.Assert.assertEquals
@@ -29,7 +29,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
-class SeparationWorkerExecutorTest {
+class SeparationWorkerPoolTest {
     private companion object {
         val TEST_MODEL_SPEC = PinnedReleaseModelSpec(
             modelId = "causal-bs-tfc-tdf-pool539-fp16",
@@ -75,11 +75,20 @@ class SeparationWorkerExecutorTest {
     ) : SourceSeparationInferenceSession {
         override val actualCpuThreads: Int = 4
 
+        val configureCalls = AtomicInteger(0)
+        val ensureCapacityHistory = CopyOnWriteArrayList<Int>()
         val runCalls = AtomicInteger(0)
+        val runCallsPerSlot = IntArray(24)
         val closed = AtomicBoolean(false)
         val closeLatch = CountDownLatch(1)
 
-        override fun configurePairCount(pairCount: Int) = Unit
+        override fun configurePairCount(pairCount: Int) {
+            configureCalls.incrementAndGet()
+        }
+
+        override fun ensurePairCapacity(minPairCount: Int) {
+            ensureCapacityHistory.add(minPairCount)
+        }
 
         override fun runPair(
             pairIndex: Int,
@@ -88,6 +97,7 @@ class SeparationWorkerExecutorTest {
             vocalOutput: FloatArray,
         ) {
             onRunPairHook?.invoke(pairIndex)
+            runCallsPerSlot[pairIndex]++
             // Identity-copy input spectrum so WOLA synthesis produces non-zero aligned vocal output.
             System.arraycopy(packedInput, 0, vocalOutput, 0, minOf(packedInput.size, vocalOutput.size))
             runCalls.incrementAndGet()
@@ -154,7 +164,7 @@ class SeparationWorkerExecutorTest {
     )
 
     private val stereo44k = SeparationAudioFormat(
-        sampleRateHz = 44_100,
+        sampleRateHz = CausalBand5ModelContract.SAMPLE_RATE_HZ,
         channelCount = 2,
         encoding = PcmEncoding.PCM_16BIT,
     )
@@ -169,9 +179,13 @@ class SeparationWorkerExecutorTest {
         val eosLatch = CountDownLatch(1)
         val eosCursor = AtomicLong(-1L)
 
-        val executor = SeparationWorkerExecutor(
+        val pool = SeparationWorkerPool(
             runtimeProvider = runtimeProvider,
             modelRepository = modelRepo,
+            graceTimerScheduler = FakeGraceTimerScheduler(),
+            threadPrioritySetter = {},
+        )
+        val stream = pool.registerStream(
             wetStemRingBuffer = wetRing,
             overloadTracker = SeparationOverloadTracker(),
             listener = object : SeparationWorkerListener {
@@ -181,37 +195,39 @@ class SeparationWorkerExecutorTest {
                     eosLatch.countDown()
                 }
             },
-            graceTimerScheduler = FakeGraceTimerScheduler(),
-            threadPrioritySetter = {},
         )
 
         try {
-            assertTrue(executor.ensureSessionStarted())
+            assertTrue(stream.ensureSessionStarted())
             assertTrue("Session should become ready asynchronously", readyLatch.await(3, TimeUnit.SECONDS))
-            assertTrue(executor.isSessionReady)
+            assertTrue(stream.isSessionReady)
             assertTrue(
                 "Expected worker thread prefix, got ${modelRepo.inspectThreadName.get()}",
-                modelRepo.inspectThreadName.get()?.startsWith(SeparationWorkerExecutor.WORKER_THREAD_NAME) == true,
+                modelRepo.inspectThreadName.get()?.startsWith(SeparationWorkerPool.WORKER_THREAD_NAME) == true,
             )
             assertNotEquals(callerThread, runtimeProvider.createThreadName.get())
 
-            val gen = executor.invalidateGeneration()
+            val gen = stream.invalidateGeneration()
             wetRing.configure(channelCount = 2, capacityFrames = 16_384, generation = gen, startFrame = 0L)
-            assertTrue(executor.submitPrepareStream(gen, stereo44k))
+            assertTrue(stream.submitPrepareStream(gen, stereo44k))
 
             val totalInputFrames = 5_000
-            val chunk = executor.acquireInputBuffer(totalInputFrames * 2)
+            val chunk = stream.acquireInputBuffer(totalInputFrames * 2)
             for (i in 0 until totalInputFrames * 2) {
                 chunk[i] = 0.25f
             }
-            assertTrue(executor.submitProcessChunk(gen, chunk, totalInputFrames, playbackSpeed = 1.0f))
-            assertTrue(executor.submitDrainEos(gen, playbackSpeed = 1.0f))
+            assertTrue(stream.submitProcessChunk(gen, chunk, totalInputFrames, playbackSpeed = 1.0f))
+            assertTrue(stream.submitDrainEos(gen, playbackSpeed = 1.0f))
 
             assertTrue("EOS drain should finish cleanly", eosLatch.await(3, TimeUnit.SECONDS))
             assertEquals(totalInputFrames.toLong(), eosCursor.get())
             assertEquals(totalInputFrames, wetRing.availableFramesFrom(gen, 0L))
+
+            val session = runtimeProvider.createdSessions.single()
+            assertEquals("Single stereo stream should keep 1-slot capacity", listOf(1), session.ensureCapacityHistory)
+            assertEquals(0, session.configureCalls.get())
         } finally {
-            assertTrue(executor.shutdownBlocking(2_000L))
+            assertTrue(pool.shutdownBlocking(2_000L))
             assertTrue(runtimeProvider.createdSessions.single().closed.get())
         }
     }
@@ -232,16 +248,19 @@ class SeparationWorkerExecutorTest {
                 Result.success(FakeInferenceSession())
             }
         }
-        val wetRing = WetStemRingBuffer()
         val failures = CopyOnWriteArrayList<SessionCreationFailureReason>()
         val firstFailLatch = CountDownLatch(1)
         val secondFailLatch = CountDownLatch(1)
         val readyLatch = CountDownLatch(1)
 
-        val executor = SeparationWorkerExecutor(
+        val pool = SeparationWorkerPool(
             runtimeProvider = runtimeProvider,
             modelRepository = modelRepo,
-            wetStemRingBuffer = wetRing,
+            graceTimerScheduler = FakeGraceTimerScheduler(),
+            threadPrioritySetter = {},
+        )
+        val stream = pool.registerStream(
+            wetStemRingBuffer = WetStemRingBuffer(),
             overloadTracker = SeparationOverloadTracker(),
             listener = object : SeparationWorkerListener {
                 override fun onSessionInitFailed(reason: SessionCreationFailureReason, detail: String?) {
@@ -252,29 +271,27 @@ class SeparationWorkerExecutorTest {
 
                 override fun onSessionReady() = readyLatch.countDown()
             },
-            graceTimerScheduler = FakeGraceTimerScheduler(),
-            threadPrioritySetter = {},
         )
 
         try {
             // Attempt 1: model file missing.
-            assertTrue(executor.ensureSessionStarted())
+            assertTrue(stream.ensureSessionStarted())
             assertTrue(firstFailLatch.await(3, TimeUnit.SECONDS))
             assertEquals(SessionCreationFailureReason.MODEL_FILE_MISSING, failures[0])
-            assertFalse(executor.isSessionReady)
+            assertFalse(stream.isSessionReady)
 
             // Attempt 2: model present, but FlatBuffer / contract validation fails.
             modelRepo.localState = presentModelState()
-            assertTrue(executor.ensureSessionStarted())
+            assertTrue(stream.ensureSessionStarted())
             assertTrue(secondFailLatch.await(3, TimeUnit.SECONDS))
             assertEquals(SessionCreationFailureReason.MODEL_CONTRACT_MISMATCH, failures[1])
 
             // Attempt 3: valid model installed -> recovers immediately with zero persisted fault.
-            assertTrue(executor.ensureSessionStarted())
+            assertTrue(stream.ensureSessionStarted())
             assertTrue(readyLatch.await(3, TimeUnit.SECONDS))
-            assertTrue(executor.isSessionReady)
+            assertTrue(stream.isSessionReady)
         } finally {
-            assertTrue(executor.shutdownBlocking(2_000L))
+            assertTrue(pool.shutdownBlocking(2_000L))
         }
     }
 
@@ -289,9 +306,13 @@ class SeparationWorkerExecutorTest {
             allowCreateReturn.await(3, TimeUnit.SECONDS)
             Result.success(FakeInferenceSession())
         }
-        val executor = SeparationWorkerExecutor(
+        val pool = SeparationWorkerPool(
             runtimeProvider = runtimeProvider,
             modelRepository = FakeModelRepository(presentModelState()),
+            graceTimerScheduler = FakeGraceTimerScheduler(),
+            threadPrioritySetter = {},
+        )
+        val stream = pool.registerStream(
             wetStemRingBuffer = WetStemRingBuffer(),
             overloadTracker = SeparationOverloadTracker(),
             listener = object : SeparationWorkerListener {
@@ -299,31 +320,27 @@ class SeparationWorkerExecutorTest {
                     readyCount.incrementAndGet()
                 }
             },
-            graceTimerScheduler = FakeGraceTimerScheduler(),
-            threadPrioritySetter = {},
         )
 
         try {
-            assertTrue(executor.ensureSessionStarted())
+            assertTrue(stream.ensureSessionStarted())
             assertTrue(enteredCreate.await(3, TimeUnit.SECONDS))
 
             // Cancel while createSession() is still compiling on the worker thread.
-            executor.releaseSessionNow()
+            stream.releaseSessionNow()
             allowCreateReturn.countDown()
 
-            val orphan = runtimeProvider.createdSessions.firstOrNull()
-            // Wait until the worker thread closes the orphaned session.
             val waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
             while (runtimeProvider.createdSessions.isEmpty() && System.nanoTime() < waitDeadline) {
                 Thread.sleep(5)
             }
-            val created = orphan ?: runtimeProvider.createdSessions.single()
+            val created = runtimeProvider.createdSessions.single()
             assertTrue("Orphan session must be closed immediately", created.closeLatch.await(3, TimeUnit.SECONDS))
             assertTrue(created.closed.get())
             assertEquals(0, readyCount.get())
-            assertFalse(executor.isSessionReady)
+            assertFalse(stream.isSessionReady)
         } finally {
-            assertTrue(executor.shutdownBlocking(2_000L))
+            assertTrue(pool.shutdownBlocking(2_000L))
         }
     }
 
@@ -344,9 +361,13 @@ class SeparationWorkerExecutorTest {
             }
         }
         val wetRing = WetStemRingBuffer()
-        val executor = SeparationWorkerExecutor(
+        val pool = SeparationWorkerPool(
             runtimeProvider = FakeRuntimeProvider { Result.success(session) },
             modelRepository = FakeModelRepository(presentModelState()),
+            graceTimerScheduler = FakeGraceTimerScheduler(),
+            threadPrioritySetter = {},
+        )
+        val stream = pool.registerStream(
             wetStemRingBuffer = wetRing,
             overloadTracker = SeparationOverloadTracker(),
             listener = object : SeparationWorkerListener {
@@ -360,31 +381,29 @@ class SeparationWorkerExecutorTest {
                     runtimeFaults.add(detail ?: "unknown")
                 }
             },
-            graceTimerScheduler = FakeGraceTimerScheduler(),
-            threadPrioritySetter = {},
         )
 
         try {
-            assertTrue(executor.ensureSessionStarted())
+            assertTrue(stream.ensureSessionStarted())
             assertTrue(readyLatch.await(3, TimeUnit.SECONDS))
 
             // 5.1 (6ch -> 3 inference pairs) so cancellation happens mid-block between slot 0 and slot 1.
             val surround44k = SeparationAudioFormat(44_100, 6, PcmEncoding.PCM_16BIT)
-            val gen1 = executor.invalidateGeneration()
+            val gen1 = stream.invalidateGeneration()
             wetRing.configure(channelCount = 6, capacityFrames = 16_384, generation = gen1, startFrame = 0L)
-            assertTrue(executor.submitPrepareStream(gen1, surround44k))
-            val chunk1 = executor.acquireInputBuffer(4_096 * 6)
-            assertTrue(executor.submitProcessChunk(gen1, chunk1, 4_096))
+            assertTrue(stream.submitPrepareStream(gen1, surround44k))
+            val chunk1 = stream.acquireInputBuffer(4_096 * 6)
+            assertTrue(stream.submitProcessChunk(gen1, chunk1, 4_096))
 
             assertTrue(enteredFirstSlot.await(3, TimeUnit.SECONDS))
 
             // Preempt mid-block (seek) and immediately start generation 2 on the same format.
-            val gen2 = executor.invalidateGeneration()
+            val gen2 = stream.invalidateGeneration()
             wetRing.resetForGeneration(newGeneration = gen2, startFrame = 0L)
-            assertTrue(executor.submitPrepareStream(gen2, surround44k))
-            val chunk2 = executor.acquireInputBuffer(4_096 * 6)
-            assertTrue(executor.submitProcessChunk(gen2, chunk2, 4_096))
-            assertTrue(executor.submitDrainEos(gen2))
+            assertTrue(stream.submitPrepareStream(gen2, surround44k))
+            val chunk2 = stream.acquireInputBuffer(4_096 * 6)
+            assertTrue(stream.submitProcessChunk(gen2, chunk2, 4_096))
+            assertTrue(stream.submitDrainEos(gen2))
 
             releaseFirstSlot.countDown()
 
@@ -392,7 +411,7 @@ class SeparationWorkerExecutorTest {
             assertTrue("No dirtyAfterCancel fault should occur: $runtimeFaults", runtimeFaults.isEmpty())
             assertEquals(4_096L, gen2Cursor.get())
         } finally {
-            assertTrue(executor.shutdownBlocking(2_000L))
+            assertTrue(pool.shutdownBlocking(2_000L))
         }
     }
 
@@ -408,9 +427,14 @@ class SeparationWorkerExecutorTest {
         val reportedCount = AtomicInteger(0)
 
         val wetRing = WetStemRingBuffer()
-        val executor = SeparationWorkerExecutor(
+        val pool = SeparationWorkerPool(
             runtimeProvider = FakeRuntimeProvider { Result.success(slowSession) },
             modelRepository = FakeModelRepository(presentModelState()),
+            graceTimerScheduler = FakeGraceTimerScheduler(),
+            nanoTimeProvider = fakeClockNs::get,
+            threadPrioritySetter = {},
+        )
+        val stream = pool.registerStream(
             wetStemRingBuffer = wetRing,
             overloadTracker = SeparationOverloadTracker(warmupBlocks = 0),
             listener = object : SeparationWorkerListener {
@@ -424,28 +448,25 @@ class SeparationWorkerExecutorTest {
                     overloadLatch.countDown()
                 }
             },
-            graceTimerScheduler = FakeGraceTimerScheduler(),
-            nanoTimeProvider = fakeClockNs::get,
-            threadPrioritySetter = {},
         )
 
         try {
-            assertTrue(executor.ensureSessionStarted())
+            assertTrue(stream.ensureSessionStarted())
             assertTrue(readyLatch.await(3, TimeUnit.SECONDS))
 
-            val gen = executor.invalidateGeneration()
+            val gen = stream.invalidateGeneration()
             wetRing.configure(channelCount = 2, capacityFrames = 32_768, generation = gen, startFrame = 0L)
-            assertTrue(executor.submitPrepareStream(gen, stereo44k))
+            assertTrue(stream.submitPrepareStream(gen, stereo44k))
 
             repeat(5) {
-                val buf = executor.acquireInputBuffer(4_096 * 2)
-                assertTrue(executor.submitProcessChunk(gen, buf, 4_096, playbackSpeed = 1.5f))
+                val buf = stream.acquireInputBuffer(4_096 * 2)
+                assertTrue(stream.submitProcessChunk(gen, buf, 4_096, playbackSpeed = 1.5f))
             }
 
             assertTrue("Overload callback must fire on the 5th slow block", overloadLatch.await(3, TimeUnit.SECONDS))
             assertEquals(5, reportedCount.get())
         } finally {
-            assertTrue(executor.shutdownBlocking(2_000L))
+            assertTrue(pool.shutdownBlocking(2_000L))
         }
     }
 
@@ -457,9 +478,13 @@ class SeparationWorkerExecutorTest {
         var readyLatch = CountDownLatch(1)
         val expiredCount = AtomicInteger(0)
 
-        val executor = SeparationWorkerExecutor(
+        val pool = SeparationWorkerPool(
             runtimeProvider = runtimeProvider,
             modelRepository = FakeModelRepository(presentModelState()),
+            graceTimerScheduler = timer,
+            threadPrioritySetter = {},
+        )
+        val stream = pool.registerStream(
             wetStemRingBuffer = WetStemRingBuffer(),
             overloadTracker = SeparationOverloadTracker(),
             listener = object : SeparationWorkerListener {
@@ -468,38 +493,36 @@ class SeparationWorkerExecutorTest {
                     readyLatch.countDown()
                 }
             },
-            graceTimerScheduler = timer,
-            threadPrioritySetter = {},
         )
 
         try {
-            assertTrue(executor.ensureSessionStarted())
+            assertTrue(stream.ensureSessionStarted())
             assertTrue(readyLatch.await(3, TimeUnit.SECONDS))
             val session1 = runtimeProvider.createdSessions[0]
 
             // Manual disable starts 15 s grace window; re-enabling cancels it and keeps hot session.
-            executor.scheduleGraceRelease(onExpired = { expiredCount.incrementAndGet() })
-            assertEquals(SeparationWorkerExecutor.DEFAULT_GRACE_RELEASE_DELAY_MS, timer.entries.last().delayMs)
-            executor.cancelGraceRelease()
+            stream.scheduleGraceRelease(onExpired = { expiredCount.incrementAndGet() })
+            assertEquals(SeparationWorkerPool.DEFAULT_GRACE_RELEASE_DELAY_MS, timer.entries.last().delayMs)
+            stream.cancelGraceRelease()
             timer.fireLatestIfActive()
 
             assertEquals(0, expiredCount.get())
             assertFalse(session1.closed.get())
-            assertTrue(executor.isSessionReady)
+            assertTrue(stream.isSessionReady)
             assertEquals(1, runtimeProvider.createCalls.get())
 
             // Next grace window expires -> invokes callback, closes session1, and stops idle worker.
-            executor.scheduleGraceRelease(onExpired = { expiredCount.incrementAndGet() })
+            stream.scheduleGraceRelease(onExpired = { expiredCount.incrementAndGet() })
             timer.fireLatestIfActive()
 
             assertEquals(1, expiredCount.get())
             assertTrue("Session 1 must close when grace expires", session1.closeLatch.await(3, TimeUnit.SECONDS))
             assertTrue(session1.closed.get())
-            assertFalse(executor.isSessionReady)
+            assertFalse(stream.isSessionReady)
 
             // Re-enabling after expiry lazily spawns a fresh worker and session.
             readyLatch = CountDownLatch(1)
-            assertTrue(executor.ensureSessionStarted())
+            assertTrue(stream.ensureSessionStarted())
             assertTrue(readyLatch.await(3, TimeUnit.SECONDS))
             assertEquals(2, runtimeProvider.createCalls.get())
             assertEquals(2, readyCount.get())
@@ -507,13 +530,100 @@ class SeparationWorkerExecutorTest {
             assertFalse(session2.closed.get())
 
             // shutdownBlocking synchronously closes session2, stops worker, and rejects future starts.
-            assertTrue(executor.shutdownBlocking(2_000L))
+            assertTrue(pool.shutdownBlocking(2_000L))
             assertTrue(session2.closed.get())
-            assertFalse(executor.isWorkerAlive)
+            assertFalse(pool.isWorkerAlive)
             assertTrue(timer.shutdownCalled)
-            assertFalse(executor.ensureSessionStarted())
+            assertFalse(stream.ensureSessionStarted())
         } finally {
-            executor.shutdownBlocking(1_000L)
+            pool.shutdownBlocking(1_000L)
+        }
+    }
+
+    @Test
+    fun pausedBackpressuredStandbyStreamNeverBlocksActivePrimaryStreamAndGrowsSlotsOnDemand() {
+        val session = FakeInferenceSession()
+        val runtime = FakeRuntimeProvider { Result.success(session) }
+        val pool = SeparationWorkerPool(
+            runtimeProvider = runtime,
+            modelRepository = FakeModelRepository(presentModelState()),
+            graceTimerScheduler = FakeGraceTimerScheduler(),
+            threadPrioritySetter = {},
+        )
+        try {
+            val ringA = WetStemRingBuffer()
+            val ringB = WetStemRingBuffer()
+            // Give ringB a tiny unread capacity (4,096 frames) so a single block fills it completely.
+            ringA.configure(channelCount = 2, capacityFrames = 32_768, generation = 1L, startFrame = 0L, retainedTailFrames = 4_096)
+            ringB.configure(channelCount = 2, capacityFrames = 4_096, generation = 1L, startFrame = 0L, retainedTailFrames = 0)
+
+            val readyA = CountDownLatch(1)
+            val readyB = CountDownLatch(1)
+            val producedA = AtomicInteger(0)
+            val producedB = AtomicInteger(0)
+            val doneA = CountDownLatch(4)
+
+            val streamA = pool.registerStream(
+                wetStemRingBuffer = ringA,
+                overloadTracker = SeparationOverloadTracker(),
+                listener = object : SeparationWorkerListener {
+                    override fun onSessionReady() = readyA.countDown()
+                    override fun onStemsProduced(generation: Long, wetReadyCursor: Long) {
+                        producedA.incrementAndGet()
+                        doneA.countDown()
+                    }
+                },
+            )
+            val streamB = pool.registerStream(
+                wetStemRingBuffer = ringB,
+                overloadTracker = SeparationOverloadTracker(),
+                listener = object : SeparationWorkerListener {
+                    override fun onSessionReady() = readyB.countDown()
+                    override fun onStemsProduced(generation: Long, wetReadyCursor: Long) {
+                        producedB.incrementAndGet()
+                    }
+                },
+            )
+
+            assertTrue(streamA.ensureSessionStarted())
+            assertTrue(streamB.ensureSessionStarted())
+            assertTrue("Session must become ready", readyA.await(3, TimeUnit.SECONDS))
+            assertEquals("Only ONE native session should be created for both streams", 1, runtime.createCalls.get())
+            assertEquals("Shared pool must never call destructive configurePairCount", 0, session.configureCalls.get())
+
+            val genA = streamA.invalidateGeneration()
+            val genB = streamB.invalidateGeneration()
+            ringA.resetForGeneration(genA, 0L)
+            ringB.resetForGeneration(genB, 0L)
+
+            assertTrue(streamA.submitPrepareStream(genA, stereo44k))
+            assertTrue(streamB.submitPrepareStream(genB, stereo44k))
+
+            // Flood paused stream B (never drained) with 4 blocks; its ring fills after block 1.
+            repeat(4) {
+                val buf = streamB.acquireInputBuffer(4_096 * 2)
+                assertTrue(streamB.submitProcessChunk(genB, buf, 4_096, 1.0f))
+            }
+            // Feed 6 blocks into active stream A (enough to emit >= 4 wet chunks).
+            repeat(6) {
+                val buf = streamA.acquireInputBuffer(4_096 * 2)
+                assertTrue(streamA.submitProcessChunk(genA, buf, 4_096, 1.0f))
+            }
+
+            assertTrue(
+                "Active stream A must keep producing stems without head-of-line stalling on full stream B",
+                doneA.await(3, TimeUnit.SECONDS),
+            )
+            assertTrue(producedA.get() >= 4)
+            assertEquals("Slots grow lazily 1 -> 2 via ensurePairCapacity", listOf(1, 2), session.ensureCapacityHistory)
+            assertEquals("Shared pool must never call destructive configurePairCount", 0, session.configureCalls.get())
+
+            // Unregistering stream B must NOT tear down the shared session or interrupt stream A.
+            assertTrue(streamB.shutdownBlocking())
+            assertTrue(streamA.isSessionReady)
+            assertEquals(1, runtime.createCalls.get())
+        } finally {
+            pool.shutdownBlocking()
         }
     }
 }

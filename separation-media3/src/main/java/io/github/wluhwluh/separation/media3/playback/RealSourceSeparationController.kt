@@ -231,7 +231,7 @@ class RealSourceSeparationController(
         liveBlend = playback.liveBlend,
         localModelState = local.localModelState,
         transferState = transfer,
-        bitPerfectBlocked = playback.bitPerfectBlocked,
         isHydrating = local.isHydrating,
+        externalBlockReasons = playback.externalBlockReasons,
     )
 }
