@@ -1824,10 +1824,12 @@ class SourceSeparationAudioSinkTest {
             repeat(18) { feedAndWaitBlock() }
             assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, h.sink.currentState)
 
-            // Lock calibrator with 4 full-buffer rejections spanning >= 600 ms.
-            // Each handleBuffer calls pumpDownstream twice; rejecting once fires recordInnerBufferFull()
-            // on the first pass and lets the retry succeed on the second pass.
-            repeat(4) {
+            // Lock calibrator with full-buffer rejections spanning >= 600 ms.
+            // Loop until calibrated because a fast worker can drain its block in pass 2 of the
+            // previous handleBuffer(), leaving a single iteration with no pending write to reject.
+            var calibrationAttempts = 0
+            while (!h.calibrator.isCalibrated && calibrationAttempts < 12) {
+                calibrationAttempts++
                 h.clockMs.addAndGet(200L)
                 val writtenFrames = h.inner.writtenBytesTotal / 4L
                 val writtenEndUs = SourceSeparationAudioSink.framesToDurationUs(writtenFrames, 44_100)
@@ -2029,6 +2031,213 @@ class SourceSeparationAudioSinkTest {
         } finally {
             stallNextRun.set(false)
             releaseWorker.countDown()
+            h.shutdown()
+        }
+    }
+
+    @Test
+    fun inputQuiescencePumpsRemainingWetAndTailFramesWithoutPlayToEndOfStream() {
+        val h = Harness()
+        try {
+            h.sink.configure(pcmConfig("unprepared-next-track"))
+            h.sink.setSeparationEnabled(enabled = true, blend = 0.0f)
+            h.waitForSessionReady()
+            h.sink.play()
+            h.sink.flush()
+
+            // Feed 5 full 4096-frame blocks plus a 1500-frame partial tail (total 21,980 frames),
+            // then stop calling handleBuffer() WITHOUT calling playToEndOfStream() — matching
+            // ExoPlayer waiting on an unprepared next MediaPeriod to advance past Track N's end.
+            var fedFrames = 0L
+            repeat(5) {
+                val ptsUs = SourceSeparationAudioSink.framesToDurationUs(fedFrames, 44_100)
+                assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), ptsUs, 1))
+                fedFrames += 4_096L
+            }
+            val tailFrames = 1_500
+            assertTrue(
+                h.sink.handleBuffer(
+                    makePcm16Buffer(tailFrames),
+                    SourceSeparationAudioSink.framesToDurationUs(fedFrames, 44_100),
+                    1,
+                ),
+            )
+            fedFrames += tailFrames.toLong()
+            h.waitForWetFrames(5 * 4_096 - 1_536)
+
+            // Before quiescence window elapses, WOLA + partial tail frames are still buffered.
+            assertTrue(
+                "Expected tail frames buffered in dryRing before quiescence drain",
+                h.inner.writtenBytesTotal < fedFrames * 4L,
+            )
+
+            // Simulate ExoPlayer polling getCurrentPositionUs() without new handleBuffer() calls.
+            h.clockMs.addAndGet(50L)
+            h.sink.getCurrentPositionUs(sourceEnded = false)
+            h.clockMs.addAndGet(100L)
+            h.sink.getCurrentPositionUs(sourceEnded = false)
+
+            assertEquals(
+                "All buffered frames (including WOLA + sub-block tail) must drain to inner without playToEndOfStream()",
+                fedFrames * 4L,
+                h.inner.writtenBytesTotal,
+            )
+
+            // If upstream later resumes (transient network stall rather than track end), separation
+            // must cleanly re-anchor and return to RUN_WET without false overload triggers.
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (System.nanoTime() < deadline && h.sink.currentState != SourceSeparationAudioSink.SinkState.RUN_WET) {
+                val ptsUs = SourceSeparationAudioSink.framesToDurationUs(fedFrames, 44_100)
+                h.sink.handleBuffer(makePcm16Buffer(4_096), ptsUs, 1)
+                fedFrames += 4_096L
+                Thread.sleep(10)
+            }
+            assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, h.sink.currentState)
+            assertTrue(h.overloadEvents.isEmpty())
+        } finally {
+            h.shutdown()
+        }
+    }
+
+    @Test
+    fun pausedGraceExpiryWithPendingTailDrainsDryFramesOnPlay() {
+        val h = Harness()
+        try {
+            h.sink.configure(pcmConfig("paused-grace-tail"))
+            h.sink.setSeparationEnabled(enabled = true, blend = 0.0f)
+            h.waitForSessionReady()
+            h.sink.play()
+            h.sink.flush()
+
+            // Enter RUN_WET and leave a non-empty tail buffered in dryRing.
+            var fedFrames = 0L
+            repeat(3) {
+                val ptsUs = SourceSeparationAudioSink.framesToDurationUs(fedFrames, 44_100)
+                assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), ptsUs, 1))
+                fedFrames += 4_096L
+                h.waitForWetFrames((it + 1) * 4_096 - 1_536)
+            }
+            assertTrue(
+                h.sink.handleBuffer(
+                    makePcm16Buffer(2_048),
+                    SourceSeparationAudioSink.framesToDurationUs(fedFrames, 44_100),
+                    1,
+                ),
+            )
+            fedFrames += 2_048L
+            assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, h.sink.currentState)
+
+            val writtenBeforePause = h.inner.writtenBytesTotal / 4L
+            assertTrue("Expected unwritten tail frames in dryRing before pause", writtenBeforePause < fedFrames)
+
+            // Pause at the played frontier, disable Karaoke, let 15 s grace expire while paused,
+            // then resume without any subsequent handleBuffer() calls.
+            h.inner.currentPositionUs = SourceSeparationAudioSink.framesToDurationUs(writtenBeforePause, 44_100)
+            h.sink.pause()
+            h.sink.setSeparationEnabled(enabled = false, blend = 0.0f)
+            h.graceScheduler.fire()
+
+            val bytesBeforePlay = h.inner.writtenBytesTotal
+            h.sink.play()
+
+            assertEquals(
+                "play() must drain remaining DRAIN_TO_BYPASS dryRing tail into inner immediately",
+                SourceSeparationAudioSink.SinkState.BYPASS,
+                h.sink.currentState,
+            )
+            assertTrue(
+                "Expected trapped tail frames to be written during play()",
+                h.inner.writtenBytesTotal > bytesBeforePlay,
+            )
+        } finally {
+            h.shutdown()
+        }
+    }
+
+    @Test
+    fun steadyStateThrottleStallWatchdogBreaksDeadlockWhenInnerPositionFreezes() {
+        val h = Harness()
+        try {
+            h.sink.setListener(
+                object : AudioSink.Listener {
+                    override fun onPositionDiscontinuity() = Unit
+                    override fun onUnderrun(bufferSize: Int, bufferSizeMs: Long, elapsedSinceLastFeedMs: Long) = Unit
+                    override fun onSkipSilenceEnabledChanged(skipSilenceEnabled: Boolean) = Unit
+                },
+            )
+            h.sink.configure(pcmConfig("mid-track-stall", sampleRateHz = 44_100, channelCount = 2))
+            h.sink.setSeparationEnabled(enabled = true, blend = 0.25f)
+            h.waitForSessionReady()
+            h.sink.play()
+            h.sink.flush()
+
+            var fedFrames = 0L
+            fun feedAndWaitBlock() {
+                val ptsUs = SourceSeparationAudioSink.framesToDurationUs(fedFrames, 44_100)
+                assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), ptsUs, 1))
+                fedFrames += 4_096L
+                val completeBlocks = (fedFrames / 4_096L).toInt()
+                h.waitForWetFrames(completeBlocks * 4_096 - 1_536)
+            }
+
+            repeat(12) { feedAndWaitBlock() }
+            assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, h.sink.currentState)
+
+            // Lock steady-state latency calibration.
+            var calibrationAttempts = 0
+            while (!h.calibrator.isCalibrated && calibrationAttempts < 12) {
+                calibrationAttempts++
+                h.clockMs.addAndGet(200L)
+                val writtenFrames = h.inner.writtenBytesTotal / 4L
+                val writtenEndUs = SourceSeparationAudioSink.framesToDurationUs(writtenFrames, 44_100)
+                h.inner.currentPositionUs = (writtenEndUs - 600_000L).coerceAtLeast(500_000L)
+                h.inner.rejectNextHandleBufferCount = 1
+                feedAndWaitBlock()
+                h.inner.rejectNextHandleBufferCount = 0
+            }
+            assertTrue(h.calibrator.isCalibrated)
+
+            // Freeze innerPosUs well behind lastWrittenEndPtsUs so steady-state throttle engages.
+            val writtenFramesBeforeStall = h.inner.writtenBytesTotal / 4L
+            val writtenEndUsBeforeStall = SourceSeparationAudioSink.framesToDurationUs(writtenFramesBeforeStall, 44_100)
+            h.inner.currentPositionUs = writtenEndUsBeforeStall - 400_000L
+            val bytesAtStallStart = h.inner.writtenBytesTotal
+
+            // First call within stall window remains throttled.
+            h.sink.handleBuffer(
+                makePcm16Buffer(1_024),
+                SourceSeparationAudioSink.framesToDurationUs(fedFrames, 44_100),
+                1,
+            )
+            fedFrames += 1_024L
+            assertEquals("Initial write should remain throttled", bytesAtStallStart, h.inner.writtenBytesTotal)
+
+            // Once innerPosUs stays frozen >= 300 ms, watchdog must release throttling and write to inner.
+            h.clockMs.addAndGet(320L)
+            h.sink.handleBuffer(
+                makePcm16Buffer(1_024),
+                SourceSeparationAudioSink.framesToDurationUs(fedFrames, 44_100),
+                1,
+            )
+            fedFrames += 1_024L
+            assertTrue(
+                "Stall watchdog must break steady throttling so AudioTrack can recover",
+                h.inner.writtenBytesTotal > bytesAtStallStart,
+            )
+            assertEquals(
+                "Recovery latch should switch wakeup cadence to fast 20 ms until inner advances",
+                20_000L,
+                h.sink.getAudioTrackBufferSizeUs(),
+            )
+
+            // A synchronous onUnderrun() callback right after recovery write must be attributed to
+            // throttling so the calibrator bumps its downstream safety floor.
+            val underrunsBefore = h.calibrator.underrunCount
+            val listener = h.inner.activeListener
+            assertNotNull("Expected intercepting AudioSink.Listener to be registered", listener)
+            listener!!.onUnderrun(22_050, 500L, 320L)
+            assertEquals(underrunsBefore + 1, h.calibrator.underrunCount)
+        } finally {
             h.shutdown()
         }
     }

@@ -261,11 +261,15 @@ internal class SourceSeparationAudioSink(
     private var eosForwardedToInner: Boolean = false
     private var eosStartMs: Long = TIME_UNSET_MS
     private var lastThrottledWallMs: Long = TIME_UNSET_MS
+    private var lastHandleBufferWallMs: Long = TIME_UNSET_MS
+    private var inQuiescencePump: Boolean = false
     private var lastWetUnderrunMarkedMs: Long = TIME_UNSET_MS
     private var overlapWetStarvationStartMs: Long = TIME_UNSET_MS
     private var resumeWetWithRampAfterDryFallback: Boolean = false
     private var awaitingPostResumeAdvance: Boolean = false
     private var resumeAnchorInnerPosUs: Long = DownstreamLatencyCalibrator.TIME_UNSET
+    private var throttleStallAnchorInnerPosUs: Long = DownstreamLatencyCalibrator.TIME_UNSET
+    private var throttleStallStartMs: Long = TIME_UNSET_MS
 
     val isAudioOffloadBlocked: Boolean
         get() = isSeparationEffectivelyActive()
@@ -684,12 +688,16 @@ internal class SourceSeparationAudioSink(
             resumeAnchorInnerPosUs = normalizedInnerPositionUs()
             lastThrottledWallMs = TIME_UNSET_MS
         }
+        // Reset the input-quiescence clock on resume so time spent paused is not miscounted as
+        // upstream starvation on the first getCurrentPositionUs() tick after play().
+        lastHandleBufferWallMs = clockMs()
         playedSinceInnerReset = true
     }
 
     override fun pause() {
         val playbackStateChanged = isPlaying
         isPlaying = false
+        lastHandleBufferWallMs = TIME_UNSET_MS
         overlapWetStarvationStartMs = TIME_UNSET_MS
         clearPostResumeAdvanceLatch()
         publishPendingDisableStateIfIdle()
@@ -697,6 +705,13 @@ internal class SourceSeparationAudioSink(
             callbacks.onPlaybackActiveChanged(isPlaying = false)
         }
         super.pause()
+    }
+
+    override fun getCurrentPositionUs(sourceEnded: Boolean): Long {
+        if (isPlaying && !inQuiescencePump && bypassInnerPendingBuffer == null) {
+            pumpOnInputQuiescenceIfNeeded()
+        }
+        return super.getCurrentPositionUs(sourceEnded)
     }
 
     override fun handleDiscontinuity() {
@@ -722,6 +737,7 @@ internal class SourceSeparationAudioSink(
         presentationTimeUs: Long,
         encodedAccessUnitCount: Int,
     ): Boolean {
+        lastHandleBufferWallMs = clockMs()
         if (bypassInnerPendingBuffer != null) {
             val accepted = super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
             if (accepted) {
@@ -1220,6 +1236,7 @@ internal class SourceSeparationAudioSink(
         prefillFirstFrameMs = TIME_UNSET_MS
         absorbLeadStartMs = TIME_UNSET_MS
         lastThrottledWallMs = TIME_UNSET_MS
+        lastHandleBufferWallMs = TIME_UNSET_MS
         lastWetUnderrunMarkedMs = TIME_UNSET_MS
         overlapWetStarvationStartMs = TIME_UNSET_MS
         resumeWetWithRampAfterDryFallback = false
@@ -1774,6 +1791,9 @@ internal class SourceSeparationAudioSink(
                 if (targetWet) userTargetGains else SourceSeparationMixCurve.UNITY_GAINS,
             )
             applyPendingControlCommands(inHandleBuffer = false)
+            if (currentState == SinkState.DRAIN_TO_BYPASS) {
+                pumpDownstream(format)
+            }
             return false
         }
 
@@ -1838,6 +1858,9 @@ internal class SourceSeparationAudioSink(
         pumpRemixToInner(format)
 
         // Synchronize state machine (GRACE_UNITY / DRAIN_TO_BYPASS / BYPASS / RUN_WET) with remixed inner.
+        // Do not eagerly pump unwritten lead frames ahead of W here: [fPlay, w) has already been
+        // written to inner, and any remaining DRAIN_TO_BYPASS lead frames will drain on the next
+        // handleBuffer() or via the quiescence pump in getCurrentPositionUs() if input stopped.
         applyPendingControlCommands(inHandleBuffer = false)
         return true
     }
@@ -2125,6 +2148,121 @@ internal class SourceSeparationAudioSink(
     private fun clearPostResumeAdvanceLatch() {
         awaitingPostResumeAdvance = false
         resumeAnchorInnerPosUs = DownstreamLatencyCalibrator.TIME_UNSET
+        clearThrottleStallAnchor()
+    }
+
+    private fun clearThrottleStallAnchor() {
+        throttleStallAnchorInnerPosUs = DownstreamLatencyCalibrator.TIME_UNSET
+        throttleStallStartMs = TIME_UNSET_MS
+    }
+
+    /**
+     * Drives pending control commands, worker outputs, and tail draining when upstream
+     * [handleBuffer] goes silent while [isPlaying] is true.
+     *
+     * Why this is required for Media3 playlist transitions: when the active track finishes
+     * decoding but the next MediaPeriod is not yet prepared (for example an unsupported/corrupt
+     * file or slow network track), `ExoPlayerImplInternal.maybeUpdateReadingPeriod()` neither
+     * marks the stream final (so `playToEndOfStream()` is never called) nor feeds new buffers,
+     * waiting instead for `getCurrentPositionUs()` to reach the track's end. Pumping from the
+     * playback thread's periodic `getCurrentPositionUs()` poll prevents ~600 ms of buffered
+     * `dryRing` audio from staying trapped and triggering Media3's 10 s `StuckPlayerException`.
+     */
+    private fun pumpOnInputQuiescenceIfNeeded() {
+        val lastInputMs = lastHandleBufferWallMs
+        if (lastInputMs == TIME_UNSET_MS) return
+        val nowMs = clockMs()
+        val quiescentMs = (nowMs - lastInputMs).coerceAtLeast(0L)
+        if (quiescentMs < INPUT_QUIESCENCE_PUMP_DELAY_MS) return
+
+        val hasBufferedWork =
+            remixActive ||
+                innerPendingBuffer != null ||
+                dryRing.bufferedLeadFrames > 0 ||
+                pendingControlCommand.get() != null
+        if (!hasBufferedWork) return
+
+        inQuiescencePump = true
+        try {
+            applyPendingControlCommands(inHandleBuffer = false)
+
+            val crossTransition = pendingCrossFormatTransition
+            if (crossTransition != null) {
+                driveCrossFormatDrain(crossTransition)
+                return
+            }
+
+            if (currentState == SinkState.BYPASS || currentState == SinkState.BYPASS_UNSUPPORTED) {
+                return
+            }
+
+            val format = activeEval?.separationFormat ?: return
+            ensureEnginePreparedAndFeed(format)
+            advanceStateTransitions(format)
+            pumpDownstream(format)
+
+            if (quiescentMs >= INPUT_QUIESCENCE_TAIL_FLUSH_DELAY_MS &&
+                currentState != SinkState.BYPASS &&
+                currentState != SinkState.BYPASS_UNSUPPORTED &&
+                !remixActive &&
+                innerPendingBuffer == null &&
+                dryRing.bufferedLeadFrames > 0 &&
+                !shouldThrottleSteadyWrite()
+            ) {
+                // Only wait for the worker if submitted full blocks can still yield additional wet
+                // frames past the causal WOLA overlap-add delay. Remaining sub-block / WOLA tail
+                // frames cannot be separated without either a subsequent block or drainEos().
+                val wolaDelayFrames = DryHistoryRingBuffer.defaultHistoryFrames(format.sampleRateHz).toLong()
+                val expectedWetCeiling = (engineSubmittedCursor - wolaDelayFrames).coerceAtLeast(0L)
+                val hasInFlightWorkerBlocks =
+                    enginePreparedForGeneration &&
+                        workerExecutor.isSessionReady &&
+                        dryRing.writeCursorFrames < expectedWetCeiling
+                val workerDrainTimedOut = quiescentMs >= eosHardTimeoutMs
+                if (!hasInFlightWorkerBlocks || workerDrainTimedOut) {
+                    flushQuiescentTailAsDry(format)
+                }
+            }
+        } finally {
+            inQuiescencePump = false
+        }
+    }
+
+    private fun flushQuiescentTailAsDry(format: SeparationAudioFormat) {
+        val wasWetPipeline = currentState == SinkState.RUN_WET ||
+            currentState == SinkState.GRACE_UNITY ||
+            currentState == SinkState.PREFILL_WET ||
+            currentState == SinkState.ABSORB_LEAD
+        var flushedAnyDry = false
+        while (dryRing.bufferedLeadFrames > 0 && innerPendingBuffer == null) {
+            dispatchDueBoundaries()
+            val toWrite = clampFramesToNextBoundary(
+                minOf(dryRing.bufferedLeadFrames, MAX_OUT_CHUNK_FRAMES),
+            )
+            if (toWrite <= 0) break
+            if (!writeDryChunkToInner(format, toWrite)) break
+            flushedAnyDry = true
+            if (dryRing.writeCursorFrames > engineSubmittedCursor) {
+                // If upstream handleBuffer() later resumes after a transient network stall rather
+                // than an unprepared next track, force ensureEnginePreparedAndFeed() to re-anchor
+                // the causal engine at the advanced writeCursor using dryRing's history tail.
+                enginePreparedForGeneration = false
+            }
+        }
+        if (flushedAnyDry && currentState == SinkState.RUN_WET) {
+            // Drop into PRIME_DRY with ramp-back even on an exact block boundary: wetReadyCursor is
+            // now behind writeCursorFrames by the causal WOLA delay, so resuming upstream audio
+            // must wait for wet catch-up without false wet-underrun strikes or a gain step.
+            transitionState(SinkState.PRIME_DRY)
+            if (wasWetPipeline && desiredEnabled) {
+                resumeWetWithRampAfterDryFallback = true
+            }
+        } else if (currentState == SinkState.DRAIN_TO_BYPASS &&
+            dryRing.bufferedLeadFrames == 0 &&
+            innerPendingBuffer == null
+        ) {
+            completeDrainToBypass()
+        }
     }
 
     private fun isAwaitingPostResumeAdvance(innerPosUs: Long): Boolean {
@@ -2149,21 +2287,54 @@ internal class SourceSeparationAudioSink(
 
     private fun shouldThrottleSteadyWrite(): Boolean {
         if (currentState != SinkState.RUN_WET && currentState != SinkState.GRACE_UNITY) {
+            clearThrottleStallAnchor()
             return false
         }
-        if (lastWrittenEndPtsUs == DownstreamLatencyCalibrator.TIME_UNSET) return false
+        if (lastWrittenEndPtsUs == DownstreamLatencyCalibrator.TIME_UNSET) {
+            clearThrottleStallAnchor()
+            return false
+        }
         val innerPosUs = normalizedInnerPositionUs()
         if (isAwaitingPostResumeAdvance(innerPosUs)) {
+            clearThrottleStallAnchor()
             return false
         }
-        return calibrator.shouldThrottle(
+        val nowMs = clockMs()
+        val throttled = calibrator.shouldThrottle(
             lastWrittenEndPtsUs = lastWrittenEndPtsUs,
             firstWrittenPtsUs = firstWrittenPtsUs,
             innerPosUs = innerPosUs,
             playbackSpeed = playbackSpeed,
             isPlaying = isPlaying,
-            nowWallUs = clockMs() * 1_000L,
+            nowWallUs = nowMs * 1_000L,
         )
+        if (!throttled) {
+            clearThrottleStallAnchor()
+            return false
+        }
+        if (innerPosUs == DownstreamLatencyCalibrator.TIME_UNSET) {
+            clearThrottleStallAnchor()
+            return true
+        }
+        // Mid-playback stall watchdog: if AudioTrack stops advancing (e.g. CBLK_DISABLED after a
+        // Bluetooth/HAL jitter or AudioFlinger buffer timeout) while diffWallUs still exceeds the
+        // throttle threshold, keeping writes throttled would prevent AudioTrack::restartIfDisabled()
+        // and maybeReportUnderrun() from ever running, ending in Media3's 10 s StuckPlayerException.
+        if (throttleStallAnchorInnerPosUs != innerPosUs || throttleStallStartMs == TIME_UNSET_MS) {
+            throttleStallAnchorInnerPosUs = innerPosUs
+            throttleStallStartMs = nowMs
+            return true
+        }
+        if ((nowMs - throttleStallStartMs) >= THROTTLE_INNER_STALL_RECOVERY_MS) {
+            awaitingPostResumeAdvance = true
+            resumeAnchorInnerPosUs = innerPosUs
+            clearThrottleStallAnchor()
+            // Keep lastThrottledWallMs fresh so a synchronous onUnderrun() on the immediate write
+            // is attributed to throttling and bumps the calibrator floor.
+            lastThrottledWallMs = nowMs
+            return false
+        }
+        return true
     }
 
     private fun recordInnerBufferFull() {
@@ -2241,6 +2412,7 @@ internal class SourceSeparationAudioSink(
         eosForwardedToInner = false
         eosStartMs = TIME_UNSET_MS
         lastThrottledWallMs = TIME_UNSET_MS
+        lastHandleBufferWallMs = TIME_UNSET_MS
         lastWetUnderrunMarkedMs = TIME_UNSET_MS
         overlapWetStarvationStartMs = TIME_UNSET_MS
         resumeWetWithRampAfterDryFallback = false
@@ -2567,6 +2739,9 @@ internal class SourceSeparationAudioSink(
         private const val RESUME_ADVANCE_CONFIRM_MARGIN_WALL_US: Long = 100_000L
         private const val MIN_RESUME_ADVANCE_CONFIRM_US: Long = 25_000L
         private const val MAX_RESUME_ADVANCE_CONFIRM_US: Long = 300_000L
+        private const val INPUT_QUIESCENCE_PUMP_DELAY_MS: Long = 40L
+        private const val INPUT_QUIESCENCE_TAIL_FLUSH_DELAY_MS: Long = 120L
+        private const val THROTTLE_INNER_STALL_RECOVERY_MS: Long = 300L
         private val EMPTY_FLOATS = FloatArray(0)
 
         internal fun mapMedia3PcmEncoding(media3Encoding: Int): PcmEncoding? = when (media3Encoding) {
