@@ -5,7 +5,7 @@ import io.github.wluhwluh.separation.core.dsp.AudioFormatGate
 import io.github.wluhwluh.separation.core.dsp.AudioFormatValidationResult
 import io.github.wluhwluh.separation.core.dsp.CausalStreamingSeparationEngine
 import io.github.wluhwluh.separation.core.model.BlockProcessMetrics
-import io.github.wluhwluh.separation.core.model.CausalBand5ModelContract
+import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
 import io.github.wluhwluh.separation.core.model.EngineFormatFailureReason
 import io.github.wluhwluh.separation.core.model.LocalModelState
 import io.github.wluhwluh.separation.core.model.SeparationAudioFormat
@@ -840,10 +840,10 @@ internal class SeparationWorkerPool(
     }
 
     private fun minRequiredFreeFramesForChunk(stream: StreamHandle, chunkFrames: Int): Int {
-        val sr = stream.configuredFormat?.sampleRateHz ?: CausalBand5ModelContract.SAMPLE_RATE_HZ
+        val sr = stream.configuredFormat?.sampleRateHz ?: BsLocoRgModelContract.SAMPLE_RATE_HZ
         val blockAtSourceRate = ceil(
-            (CausalBand5ModelContract.BLOCK_SAMPLES.toDouble() * sr.toDouble()) /
-                CausalBand5ModelContract.SAMPLE_RATE_HZ.toDouble(),
+            (BsLocoRgModelContract.BLOCK_SAMPLES.toDouble() * sr.toDouble()) /
+                BsLocoRgModelContract.SAMPLE_RATE_HZ.toDouble(),
         ).toInt()
         val expected = maxOf(chunkFrames, blockAtSourceRate) + RESAMPLER_EMIT_MARGIN_FRAMES
         val halfUnreadCap = (stream.wetStemRingBuffer.unreadCapacityFrames() / 2).coerceAtLeast(1)
@@ -851,10 +851,10 @@ internal class SeparationWorkerPool(
     }
 
     private fun minRequiredFreeFramesForEos(stream: StreamHandle): Int {
-        val sr = stream.configuredFormat?.sampleRateHz ?: CausalBand5ModelContract.SAMPLE_RATE_HZ
+        val sr = stream.configuredFormat?.sampleRateHz ?: BsLocoRgModelContract.SAMPLE_RATE_HZ
         val twoBlocksAtSourceRate = ceil(
-            (2.0 * CausalBand5ModelContract.BLOCK_SAMPLES.toDouble() * sr.toDouble()) /
-                CausalBand5ModelContract.SAMPLE_RATE_HZ.toDouble(),
+            (2.0 * BsLocoRgModelContract.BLOCK_SAMPLES.toDouble() * sr.toDouble()) /
+                BsLocoRgModelContract.SAMPLE_RATE_HZ.toDouble(),
         ).toInt() + RESAMPLER_EMIT_MARGIN_FRAMES
         val halfUnreadCap = (stream.wetStemRingBuffer.unreadCapacityFrames() / 2).coerceAtLeast(1)
         return minOf(twoBlocksAtSourceRate, halfUnreadCap)

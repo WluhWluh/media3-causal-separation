@@ -1,7 +1,7 @@
 package io.github.wluhwluh.separation.media3.playback
 
 import io.github.wluhwluh.separation.core.model.BlockProcessMetrics
-import io.github.wluhwluh.separation.core.model.CausalBand5ModelContract
+import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
 import kotlin.math.roundToInt
 
 /**
@@ -146,8 +146,8 @@ internal class SeparationOverloadTracker(
         const val DEFAULT_WARMUP_BLOCKS: Int = 6
         const val LOAD_EMA_ALPHA: Double = 0.25
         const val NOMINAL_BLOCK_DURATION_MS: Double =
-            CausalBand5ModelContract.BLOCK_SAMPLES.toDouble() * 1_000.0 /
-                CausalBand5ModelContract.SAMPLE_RATE_HZ.toDouble()
+            BsLocoRgModelContract.BLOCK_SAMPLES.toDouble() * 1_000.0 /
+                BsLocoRgModelContract.SAMPLE_RATE_HZ.toDouble()
 
         fun effectiveBlockBudgetMs(playbackSpeed: Float): Double {
             val clampedSpeed = if (playbackSpeed.isFinite() && playbackSpeed > 1.0f) {

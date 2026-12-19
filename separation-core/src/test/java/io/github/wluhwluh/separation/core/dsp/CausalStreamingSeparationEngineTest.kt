@@ -9,6 +9,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -26,8 +28,8 @@ class CausalStreamingSeparationEngineTest {
 
     /**
      * Deterministic in-memory fake [SourceSeparationInferenceSession] exercising multi-slot
-     * isolation, frequency-selective resampled residual separation, per-slot NaN injection, and mid-block
-     * cancellation hooks without native runtime dependencies.
+     * isolation, frequency-selective resampled residual separation, per-slot NaN injection, and
+     * mid-block cancellation hooks on the pure-Kotlin FP32 reference DSP path.
      */
     private class FakeInferenceSession(
         var mode: FakeMode = FakeMode.HALF_VOCAL,
@@ -93,7 +95,7 @@ class CausalStreamingSeparationEngineTest {
                 FakeMode.LOW_BAND_VOCAL -> {
                     // Keep bins [0, 200) (< ~4.3 kHz at 44.1 kHz) as vocal; zero higher bins.
                     val frames = CausalStreamingSeparationEngine.FRAMES_PER_BLOCK
-                    val bins = CausalBand5FrontEnd.BINS
+                    val bins = BsLocoRgFrontEnd.BINS
                     val cutoffBin = 200
                     for (t in 0 until frames) {
                         val frameBase = t * bins * 4
@@ -147,6 +149,94 @@ class CausalStreamingSeparationEngineTest {
     }
 
     @Test
+    fun `no-AGC unit-RMS pipeline achieves exact minus-40 dB scale equivariance and matches Phase 0 golden replay`() {
+        // 1. Synthetic -40 dB vs 0 dB gain equivariance on the full engine (No-AGC).
+        val halfSession = FakeInferenceSession(mode = FakeMode.HALF_VOCAL)
+        val synthEngine = CausalStreamingSeparationEngine(halfSession)
+        assertFalse(synthEngine.isUsingNativeBlockDsp)
+        assertTrue(
+            synthEngine.reconfigure(SeparationAudioFormat(44_100, 2, PcmEncoding.PCM_FLOAT))
+                is AudioFormatValidationResult.Supported,
+        )
+
+        val n = 12_288
+        val fullScale = FloatArray(n * 2) { i ->
+            val f = i / 2
+            val ch = i and 1
+            val freq = if (ch == 0) 440.0 else 660.0
+            (0.45 * sin(2.0 * PI * freq * f / 44_100.0)).toFloat()
+        }
+        val minus40Db = FloatArray(fullScale.size) { i -> fullScale[i] * 0.01f }
+
+        val col0 = StemCollector(2)
+        assertTrue(synthEngine.process(fullScale, n, onOutput = col0))
+        assertTrue(synthEngine.drainEos(onOutput = col0))
+
+        synthEngine.reset()
+        val colM40 = StemCollector(2)
+        assertTrue(synthEngine.process(minus40Db, n, onOutput = colM40))
+        assertTrue(synthEngine.drainEos(onOutput = colM40))
+        synthEngine.close()
+
+        val v0 = col0.vocalArray()
+        val vM40Scaled = FloatArray(v0.size) { i -> colM40.vocalArray()[i] * 100.0f }
+        val equivarianceSnr = snrDb(vM40Scaled, v0)
+        assertTrue("Expected -40 dB scale equivariance SNR > 105 dB, got $equivarianceSnr dB", equivarianceSnr > 105.0)
+
+        // 2. Phase 0 PyTorch golden 44.1 kHz 6-block replay (verifying full STFT + s_t + WOLA + residual).
+        val mix44k = loadGoldenFloats("golden-v1/stream44k_mix_stereo.f32")
+        val allVocalCore = loadGoldenFloats("golden-v1/stream44k_all_vocal_core.f32")
+        val refVocalPcm = loadGoldenFloats("golden-v1/stream44k_vocal_pcm.f32")
+        val refAccompPcm = loadGoldenFloats("golden-v1/stream44k_accomp_pcm.f32")
+        val refM40VocalPcm = loadGoldenFloats("golden-v1/stream44k_minus40db_vocal_pcm.f32")
+
+        val blockSpecFloats = 8 * BsLocoRgFrontEnd.BINS * 4
+        var blockCursor = 0
+        val goldenSession = object : SourceSeparationInferenceSession {
+            override val actualCpuThreads: Int = 1
+            override fun configurePairCount(pairCount: Int) = Unit
+            override fun ensurePairCapacity(minPairCount: Int) = Unit
+            override fun runPair(pairIndex: Int, packedInput: FloatArray, envInput: FloatArray, vocalOutput: FloatArray) {
+                val b = blockCursor++
+                if (b < 6) {
+                    System.arraycopy(allVocalCore, b * blockSpecFloats, vocalOutput, 0, blockSpecFloats)
+                } else {
+                    vocalOutput.fill(0.0f)
+                }
+            }
+            override fun resetPairCache(pairIndex: Int) = Unit
+            override fun resetCaches() { blockCursor = 0 }
+            override fun close() = Unit
+        }
+
+        val goldenEngine = CausalStreamingSeparationEngine(goldenSession)
+        assertTrue(
+            goldenEngine.reconfigure(SeparationAudioFormat(44_100, 2, PcmEncoding.PCM_FLOAT))
+                is AudioFormatValidationResult.Supported,
+        )
+        val goldenCol = StemCollector(2)
+        val totalFrames = mix44k.size / 2
+        assertTrue(goldenEngine.process(mix44k, totalFrames, onOutput = goldenCol))
+        // The 6 real blocks emit exactly 24,576 - 1,536 = 23,040 aligned frames depending solely on blocks 0..5.
+        val realAlignedFrames = totalFrames - CausalStreamingSeparationEngine.WOLA_DELAY_SAMPLES
+        assertEquals(realAlignedFrames, goldenCol.totalFrames)
+        val realAlignedFloats = realAlignedFrames * 2
+        val vocalGoldenSnr = snrDb(goldenCol.vocalArray(), refVocalPcm.copyOf(realAlignedFloats))
+        val accompGoldenSnr = snrDb(goldenCol.accompArray(), refAccompPcm.copyOf(realAlignedFloats))
+        assertTrue("Golden 44.1k vocal PCM SNR too low: $vocalGoldenSnr dB", vocalGoldenSnr > 125.0)
+        assertTrue("Golden 44.1k accomp PCM SNR too low: $accompGoldenSnr dB", accompGoldenSnr > 125.0)
+
+        // Replay at -40 dB input scale and compare directly against PyTorch stream44k_minus40db_vocal_pcm.
+        goldenEngine.reset()
+        val mix44kM40 = FloatArray(mix44k.size) { i -> mix44k[i] * 0.01f }
+        val goldenM40Col = StemCollector(2)
+        assertTrue(goldenEngine.process(mix44kM40, totalFrames, onOutput = goldenM40Col))
+        val m40GoldenSnr = snrDb(goldenM40Col.vocalArray(), refM40VocalPcm.copyOf(realAlignedFloats))
+        assertTrue("Golden -40 dB vocal PCM SNR too low: $m40GoldenSnr dB", m40GoldenSnr > 100.0)
+        goldenEngine.close()
+    }
+
+    @Test
     fun `all 1 to 24ch layouts and Vorbis Opus mappings preserve exact identity and LFE bypass`() {
         data class LayoutCase(
             val label: String,
@@ -166,18 +256,14 @@ class CausalStreamingSeparationEngineTest {
             LayoutCase("3.1", 4, ChannelPairPlan.LAYOUT_3POINT1, null, intArrayOf(3)),
             LayoutCase("5.0", 5, ChannelPairPlan.LAYOUT_5POINT0, null, intArrayOf()),
             LayoutCase("5.1 SMPTE", 6, ChannelPairPlan.LAYOUT_5POINT1, null, intArrayOf(3)),
-            // Vorbis/Opus 5.1 physical order: [FL, FC, FR, BL, BR, LFE] -> LFE lives at physical slot 5.
             LayoutCase("5.1 Vorbis/Opus", 6, SeparationAudioFormat.NO_CHANNEL_MASK, intArrayOf(0, 2, 1, 5, 3, 4), intArrayOf(5)),
             LayoutCase("6.1 back", 7, ChannelPairPlan.LAYOUT_6POINT1_BACK, null, intArrayOf(3)),
-            // Vorbis/Opus 6.1(side) physical order -> LFE lives at physical slot 6.
             LayoutCase("6.1 side Vorbis/Opus", 7, SeparationAudioFormat.NO_CHANNEL_MASK, intArrayOf(0, 2, 1, 6, 5, 3, 4), intArrayOf(6)),
             LayoutCase("7.1 SMPTE", 8, ChannelPairPlan.LAYOUT_7POINT1, null, intArrayOf(3)),
-            // Vorbis/Opus 7.1 physical order -> LFE lives at physical slot 7.
             LayoutCase("7.1 Vorbis/Opus", 8, SeparationAudioFormat.NO_CHANNEL_MASK, intArrayOf(0, 2, 1, 7, 5, 6, 3, 4), intArrayOf(7)),
             LayoutCase("5.1.2", 8, ChannelPairPlan.LAYOUT_5POINT1POINT2, null, intArrayOf(3)),
             LayoutCase("5.1.4", 10, ChannelPairPlan.LAYOUT_5POINT1POINT4, null, intArrayOf(3)),
             LayoutCase("7.1.4 Atmos", 12, ChannelPairPlan.LAYOUT_7POINT1POINT4, null, intArrayOf(3)),
-            // 22.2 (24ch): LFE (bit 5 -> slot 3) and LFE2 (bit 25 -> slot 23).
             LayoutCase("22.2 (24ch)", 24, ChannelPairPlan.LAYOUT_22POINT2, null, intArrayOf(3, 23)),
         )
 
@@ -202,7 +288,6 @@ class CausalStreamingSeparationEngineTest {
                 plan.bypassChannels.toList(),
             )
 
-            // Distinct sine frequency per physical channel so any misrouting immediately shows up.
             val input = FloatArray(totalFrames * tc.channelCount)
             for (f in 0 until totalFrames) {
                 val base = f * tc.channelCount
@@ -213,7 +298,6 @@ class CausalStreamingSeparationEngineTest {
             }
 
             val collector = StemCollector(tc.channelCount)
-            // Feed in awkward non-block-aligned chunks (777 frames) + drainEos().
             var offset = 0
             while (offset < totalFrames) {
                 val chunk = minOf(777, totalFrames - offset)
@@ -259,8 +343,6 @@ class CausalStreamingSeparationEngineTest {
         val session = FakeInferenceSession(mode = FakeMode.LOW_BAND_VOCAL)
         val engine = CausalStreamingSeparationEngine(session)
 
-        // 1. 96 kHz 5.1 stream with 1 kHz vocal-band tone + 24 kHz ultrasonic tone on main channels,
-        //    and 60 Hz bass on LFE (slot 3).
         val rate = 96_000
         val ch = 6
         val n = 24_000 // 250 ms at 96 kHz
@@ -282,12 +364,12 @@ class CausalStreamingSeparationEngineTest {
             pure1k[f] = s1k
             pure24k[f] = s24k
             val base = f * ch
-            input[base + 0] = s1k + s24k // FL
-            input[base + 1] = s1k + s24k // FR
-            input[base + 2] = s1k + s24k // FC (mono slot)
-            input[base + 3] = lfe        // LFE (bypass)
-            input[base + 4] = s24k       // BL (ultrasonic only)
-            input[base + 5] = s24k       // BR (ultrasonic only)
+            input[base + 0] = s1k + s24k
+            input[base + 1] = s1k + s24k
+            input[base + 2] = s1k + s24k
+            input[base + 3] = lfe
+            input[base + 4] = s24k
+            input[base + 5] = s24k
         }
 
         val collector = StemCollector(ch)
@@ -303,7 +385,6 @@ class CausalStreamingSeparationEngineTest {
         val vocal = collector.vocalArray()
         val accomp = collector.accompArray()
 
-        // Full-band algebraic identity vocal + accomp == dry across all 6 channels & all N frames.
         var maxIdentityErr = 0.0f
         var maxLfeVocal = 0.0f
         var maxLfeAccompErr = 0.0f
@@ -320,7 +401,6 @@ class CausalStreamingSeparationEngineTest {
         assertEquals("LFE vocal must be 0 in resampled residual path", 0.0f, maxLfeVocal, 0.0f)
         assertEquals("LFE accomp must be bit-exact in resampled residual path", 0.0f, maxLfeAccompErr, 0.0f)
 
-        // Check interior [4096 .. n - 4096) for phase-aligned 1 kHz extraction and 24 kHz ultrasonic retention.
         val start = 4_096
         val end = n - 4_096
         val flVocal = FloatArray(end - start) { i -> vocal[(start + i) * ch + 0] }
@@ -343,13 +423,12 @@ class CausalStreamingSeparationEngineTest {
         assertTrue("BL pure 24 kHz ultrasonic retention SNR too low: $snrBl24k dB", snrBl24k > 55.0)
         assertTrue("BL ultrasonic leaked into vocal: rms=$blVocalRms", blVocalRms < 1e-3)
 
-        // 2. Exact frame conservation across awkward lengths and all edge rates (16k, 44.1k, 48k, 96k, 192k).
         val rates = intArrayOf(16_000, 44_100, 48_000, 96_000, 192_000)
         val lengths = intArrayOf(0, 1, 10, 1_500, 2_560, 3_000, 4_096, 7_777)
         for (sr in rates) {
             assertTrue(
                 engine.reconfigure(SeparationAudioFormat(sr, 2, PcmEncoding.PCM_FLOAT))
-                    is AudioFormatValidationResult.Supported
+                    is AudioFormatValidationResult.Supported,
             )
             for (len in lengths) {
                 engine.reset()
@@ -357,7 +436,6 @@ class CausalStreamingSeparationEngineTest {
                 val col = StemCollector(2)
                 assertTrue(engine.process(buf, len, onOutput = col))
                 assertTrue(engine.drainEos(onOutput = col))
-                // Second drainEos() must be an idempotent no-op.
                 assertTrue(engine.drainEos(onOutput = col))
                 assertEquals("rate=$sr len=$len frame conservation failed", len.toLong(), engine.totalOutputFrames)
                 assertEquals("rate=$sr len=$len collector count failed", len, col.totalFrames)
@@ -375,13 +453,12 @@ class CausalStreamingSeparationEngineTest {
         for (sr in intArrayOf(44_100, 48_000)) {
             assertTrue(
                 engine.reconfigure(SeparationAudioFormat(sr, 2, PcmEncoding.PCM_16BIT))
-                    is AudioFormatValidationResult.Supported
+                    is AudioFormatValidationResult.Supported,
             )
             val maxAllowedPeak = if (sr == 44_100) 1.05f else 1.25f
 
             for (len in lengths) {
                 engine.reset()
-                // Hard-cut full-scale cosine (starts at +0.9f, ends abruptly without fade-out).
                 val input = FloatArray(len * 2)
                 for (f in 0 until len) {
                     val s = (0.9 * cos(2.0 * PI * 440.0 * f / sr)).toFloat()
@@ -411,11 +488,11 @@ class CausalStreamingSeparationEngineTest {
     }
 
     @Test
-    fun `primeHistory warms AGC and STFT context while preserving exact 0-offset alignment`() {
+    fun `primeHistory warms STFT context while preserving exact 0-offset alignment across 44_1 kHz and 48 kHz`() {
         val session = FakeInferenceSession(mode = FakeMode.FULL_VOCAL)
         val engine = CausalStreamingSeparationEngine(session)
 
-        // 1. 44.1 kHz verification: continuous -6 dBFS 440 Hz cosine split into 1536 history + 8192 stream.
+        // 1. 44.1 kHz verification: continuous 440 Hz cosine split into 1536 history + 8192 stream.
         val histLen = CausalStreamingSeparationEngine.WOLA_DELAY_SAMPLES
         val streamLen = 8_192
         val fullSignal = FloatArray((histLen + streamLen) * 2)
@@ -428,34 +505,28 @@ class CausalStreamingSeparationEngineTest {
 
         assertTrue(
             engine.reconfigure(SeparationAudioFormat(44_100, 2, PcmEncoding.PCM_FLOAT))
-                is AudioFormatValidationResult.Supported
+                is AudioFormatValidationResult.Supported,
         )
 
-        // Cold run (no primeHistory): capture Block 0 Frame 0 spectrum.
         var coldFrame0Packed: FloatArray? = null
         session.onBeforeRunPair = { _, packed ->
             if (coldFrame0Packed == null) {
-                coldFrame0Packed = packed.copyOf(CausalBand5FrontEnd.BINS * 4)
+                coldFrame0Packed = packed.copyOf(BsLocoRgFrontEnd.BINS * 4)
             }
         }
         val coldCol = StemCollector(2)
         assertTrue(engine.process(streamSlice, streamLen, onOutput = coldCol))
         assertTrue(engine.drainEos(onOutput = coldCol))
 
-        // Primed run: call primeHistory with real past 1536 frames before feeding streamSlice.
         engine.reset()
-        assertEquals(0.0, engine.pairSlotForTest(0).currentAgcGainDb(), 1e-6)
         engine.primeHistory(fullSignal, histLen)
-        // Must not emit frames or shift counters, and AGC should have already attenuated from 0 dB toward -14 dB.
         assertEquals(0L, engine.totalInputFrames)
         assertEquals(0L, engine.totalOutputFrames)
-        val primedAgcDb = engine.pairSlotForTest(0).currentAgcGainDb()
-        assertTrue("Expected AGC to settle negative on history, got $primedAgcDb dB", primedAgcDb < -1.5)
 
         var primedFrame0Packed: FloatArray? = null
         session.onBeforeRunPair = { _, packed ->
             if (primedFrame0Packed == null) {
-                primedFrame0Packed = packed.copyOf(CausalBand5FrontEnd.BINS * 4)
+                primedFrame0Packed = packed.copyOf(BsLocoRgFrontEnd.BINS * 4)
             }
         }
         val primedCol = StemCollector(2)
@@ -463,7 +534,6 @@ class CausalStreamingSeparationEngineTest {
         assertTrue(engine.drainEos(onOutput = primedCol))
 
         assertEquals(streamLen, primedCol.totalFrames)
-        // Output must stay strictly 0-offset aligned to streamSlice (NOT shifted by 1536).
         val primedVocal = primedCol.vocalArray()
         val openingSnr = snrDb(
             primedVocal.copyOfRange(0, histLen * 2),
@@ -471,8 +541,7 @@ class CausalStreamingSeparationEngineTest {
         )
         assertTrue("Primed opening 1536 samples should align 1:1 with streamSlice: SNR=$openingSnr dB", openingSnr > 100.0)
 
-        // Compare Frame 0 off-peak spectral leakage (bins >= 100, far above 440 Hz bin ~20):
-        // cold start has a sharp 0 -> 0.5 step creating broadband leakage; primed start is clean.
+        // Cold start has a sharp 0 -> 0.5 step creating broadband leakage; primed start is clean.
         val coldLeak = highBinEnergy(coldFrame0Packed!!, startBin = 100)
         val primedLeak = highBinEnergy(primedFrame0Packed!!, startBin = 100)
         val leakReductionDb = 10.0 * ln((coldLeak + 1e-18) / (primedLeak + 1e-18)) / ln(10.0)
@@ -485,7 +554,7 @@ class CausalStreamingSeparationEngineTest {
         session.onBeforeRunPair = null
         assertTrue(
             engine.reconfigure(SeparationAudioFormat(48_000, 2, PcmEncoding.PCM_FLOAT))
-                is AudioFormatValidationResult.Supported
+                is AudioFormatValidationResult.Supported,
         )
         val hist48k = 1_672
         val stream48kLen = 6_000
@@ -496,8 +565,6 @@ class CausalStreamingSeparationEngineTest {
         engine.primeHistory(full48k, hist48k)
         assertEquals(0L, engine.totalInputFrames)
         assertEquals(0L, engine.totalOutputFrames)
-        val primedAgc48kDb = engine.pairSlotForTest(0).currentAgcGainDb()
-        assertTrue("Expected 48 kHz AGC to settle negative, got $primedAgc48kDb dB", primedAgc48kDb < -1.2)
 
         val col48k = StemCollector(2)
         assertTrue(engine.process(stream48k, stream48kLen, onOutput = col48k))
@@ -516,11 +583,10 @@ class CausalStreamingSeparationEngineTest {
         val session = FakeInferenceSession(mode = FakeMode.HALF_VOCAL)
         val engine = CausalStreamingSeparationEngine(session)
 
-        // 5.1 SMPTE: 3 inference slots (0=(FL,FR), 1=(BL,BR), 2=FC) + LFE bypass (slot 3).
         assertTrue(
             engine.reconfigure(
-                SeparationAudioFormat(44_100, 6, PcmEncoding.PCM_FLOAT, ChannelPairPlan.LAYOUT_5POINT1)
-            ) is AudioFormatValidationResult.Supported
+                SeparationAudioFormat(44_100, 6, PcmEncoding.PCM_FLOAT, ChannelPairPlan.LAYOUT_5POINT1),
+            ) is AudioFormatValidationResult.Supported,
         )
 
         val totalFrames = 4_096 * 3
@@ -531,12 +597,10 @@ class CausalStreamingSeparationEngineTest {
                 input[base + c] = (0.3 * sin(2.0 * PI * (220.0 + c * 110.0) * f / 44_100.0)).toFloat()
             }
         }
-        // Inject hardware/OEM FLAC-style NaN/Infinity into input PCM on Block 0.
         input[100 * 6 + 0] = Float.NaN
         input[200 * 6 + 3] = Float.POSITIVE_INFINITY
         input[300 * 6 + 4] = Float.NEGATIVE_INFINITY
 
-        // Inject NaN in model output for slot 1 (BL, BR) on Block 1 (call index 1) ONLY.
         session.injectNonFinitePair = 1
         session.injectNonFiniteCallIndex = 1
         session.injectNonFiniteValue = Float.NaN
@@ -549,17 +613,15 @@ class CausalStreamingSeparationEngineTest {
                 frameCount = totalFrames,
                 onMetrics = { metricsList.add(it) },
                 onOutput = collector,
-            )
+            ),
         )
         assertTrue(engine.drainEos(onMetrics = { metricsList.add(it) }, onOutput = collector))
         assertEquals(totalFrames, collector.totalFrames)
 
-        // Block 0 clean, Block 1 recovered, Block 2 & EOS clean.
         assertFalse(metricsList[0].nonFiniteRecovered)
         assertTrue(metricsList[1].nonFiniteRecovered)
         assertFalse(metricsList[2].nonFiniteRecovered)
 
-        // Only slot 1's cache was reset (slots 0 and 2 undisturbed).
         assertEquals(listOf(1), session.resetPairCacheCalls)
 
         val vocal = collector.vocalArray()
@@ -569,8 +631,6 @@ class CausalStreamingSeparationEngineTest {
             assertTrue("Accomp contained non-finite at $i", accomp[i].isFinite())
         }
 
-        // During Block 1 (emitted frames [2560 .. 2560+4096)), slot 1 (BL=4, BR=5) fell back to dry (vocal==0),
-        // while slot 0 (FL=0) continued separating normally.
         var block1Slot1VocalPeak = 0.0f
         var block1Slot0VocalPeak = 0.0f
         for (f in 2_560 until 2_560 + 4_096) {
@@ -580,7 +640,6 @@ class CausalStreamingSeparationEngineTest {
         assertEquals("Faulted slot 1 must output 0 vocal on Block 1", 0.0f, block1Slot1VocalPeak, 0.0f)
         assertTrue("Healthy slot 0 must stay separated on Block 1", block1Slot0VocalPeak > 0.05f)
 
-        // On Block 2 (emitted frames [6656 .. 6656+4096)), slot 1 must have cleanly recovered with non-zero vocal.
         var block2Slot1VocalPeak = 0.0f
         for (f in 6_656 until 6_656 + 4_096) {
             block2Slot1VocalPeak = maxOf(block2Slot1VocalPeak, abs(vocal[f * 6 + 4]))
@@ -594,18 +653,16 @@ class CausalStreamingSeparationEngineTest {
         val session = FakeInferenceSession(mode = FakeMode.HALF_VOCAL)
         val engine = CausalStreamingSeparationEngine(session)
 
-        // 7.1.4 Atmos: 6 inference slots (5 pairs + FC) + LFE.
         assertTrue(
             engine.reconfigure(
-                SeparationAudioFormat(44_100, 12, PcmEncoding.PCM_FLOAT, ChannelPairPlan.LAYOUT_7POINT1POINT4)
-            ) is AudioFormatValidationResult.Supported
+                SeparationAudioFormat(44_100, 12, PcmEncoding.PCM_FLOAT, ChannelPairPlan.LAYOUT_7POINT1POINT4),
+            ) is AudioFormatValidationResult.Supported,
         )
 
         val blockFrames = 4_096
         val input = FloatArray(blockFrames * 12) { i -> (0.25 * sin(0.013 * i)).toFloat() }
         val genBeforeCancel = engine.currentGeneration()
 
-        // Preempt from inside pair 1 (so pairs 0 & 1 run, pairs 2..5 must NOT run).
         session.onBeforeRunPair = { pairIndex, _ ->
             if (pairIndex == 1) {
                 engine.cancelPending()
@@ -623,17 +680,15 @@ class CausalStreamingSeparationEngineTest {
         assertEquals("Pairs 2..5 should have been skipped", 2, session.totalRunPairCalls)
         assertEquals("Cancelled block must not emit output", 0, cancelledCol.totalFrames)
 
-        // Stale generation task arriving after cancel returns false without throwing.
         assertFalse(
             engine.process(
                 interleavedInput = input,
                 frameCount = blockFrames,
                 expectedGeneration = genBeforeCancel,
                 onOutput = cancelledCol,
-            )
+            ),
         )
 
-        // After reset(), two independent runs must be bit-for-bit identical.
         session.onBeforeRunPair = null
         engine.reset()
         val run1 = StemCollector(12)
@@ -655,7 +710,6 @@ class CausalStreamingSeparationEngineTest {
         val session = FakeInferenceSession(mode = FakeMode.HALF_VOCAL)
         val engine = CausalStreamingSeparationEngine(session)
 
-        // Unsupported formats return exact reasons and leave engine unconfigured.
         val lowRate = engine.reconfigure(SeparationAudioFormat(8_000, 2, PcmEncoding.PCM_16BIT))
         assertEquals(
             EngineFormatFailureReason.UNSUPPORTED_SAMPLE_RATE,
@@ -670,14 +724,13 @@ class CausalStreamingSeparationEngineTest {
         )
 
         val badMap = engine.reconfigure(
-            SeparationAudioFormat(44_100, 2, PcmEncoding.PCM_16BIT, outputChannelMapping = intArrayOf(0, 0))
+            SeparationAudioFormat(44_100, 2, PcmEncoding.PCM_16BIT, outputChannelMapping = intArrayOf(0, 0)),
         )
         assertEquals(
             EngineFormatFailureReason.INVALID_CHANNEL_MAPPING,
             (badMap as AudioFormatValidationResult.Unsupported).reason,
         )
 
-        // Dynamic switches reuse single session while scaling pair count 1 -> 3 -> 6 -> 1 -> 1.
         assertTrue(engine.reconfigure(SeparationAudioFormat(44_100, 2, PcmEncoding.PCM_16BIT)) is AudioFormatValidationResult.Supported)
         assertTrue(engine.reconfigure(SeparationAudioFormat(48_000, 6, PcmEncoding.PCM_16BIT, ChannelPairPlan.LAYOUT_5POINT1)) is AudioFormatValidationResult.Supported)
         assertTrue(engine.reconfigure(SeparationAudioFormat(48_000, 12, PcmEncoding.PCM_FLOAT, ChannelPairPlan.LAYOUT_7POINT1POINT4)) is AudioFormatValidationResult.Supported)
@@ -688,7 +741,7 @@ class CausalStreamingSeparationEngineTest {
         assertEquals(5, session.resetCachesCount)
 
         engine.close()
-        engine.close() // Idempotent
+        engine.close()
         assertTrue(session.closed)
         assertFalse(engine.isConfigured)
     }
@@ -698,7 +751,6 @@ class CausalStreamingSeparationEngineTest {
         var fakeClockNs = 1_000_000_000L
         val session = FakeInferenceSession(mode = FakeMode.HALF_VOCAL)
         session.onBeforeRunPair = { _, _ ->
-            // Simulate 30 ms compute per block.
             fakeClockNs += 30_000_000L
         }
         val engine = CausalStreamingSeparationEngine(
@@ -707,16 +759,14 @@ class CausalStreamingSeparationEngineTest {
         )
         assertTrue(
             engine.reconfigure(SeparationAudioFormat(44_100, 2, PcmEncoding.PCM_FLOAT))
-                is AudioFormatValidationResult.Supported
+                is AudioFormatValidationResult.Supported,
         )
 
         val block = FloatArray(4_096 * 2) { 0.1f }
         val metrics = ArrayList<BlockProcessMetrics>()
         val noop = StemOutputConsumer { _, _, _ -> }
 
-        // At 1.0x speed: budget ≈ 92.88 ms, elapsed = 30 ms -> not over budget.
         assertTrue(engine.process(block, 4_096, playbackSpeed = 1.0f, onMetrics = { metrics.add(it) }, onOutput = noop))
-        // At 4.0x speed: budget ≈ 23.22 ms, elapsed = 30 ms -> over budget (rtf > 1.0).
         assertTrue(engine.process(block, 4_096, playbackSpeed = 4.0f, onMetrics = { metrics.add(it) }, onOutput = noop))
 
         assertEquals(2, metrics.size)
@@ -730,6 +780,16 @@ class CausalStreamingSeparationEngineTest {
         assertTrue(metrics[1].isOverBudget)
         assertTrue(metrics[1].rtf > 1.2)
         engine.close()
+    }
+
+    private fun loadGoldenFloats(resourcePath: String): FloatArray {
+        val bytes = checkNotNull(javaClass.classLoader?.getResourceAsStream(resourcePath)) {
+            "Missing test resource: $resourcePath"
+        }.use { it.readBytes() }
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+        val out = FloatArray(buf.remaining())
+        buf.get(out)
+        return out
     }
 
     private companion object {
@@ -753,7 +813,7 @@ class CausalStreamingSeparationEngineTest {
 
         fun highBinEnergy(framePacked: FloatArray, startBin: Int): Double {
             var e = 0.0
-            for (b in startBin until CausalBand5FrontEnd.BINS) {
+            for (b in startBin until BsLocoRgFrontEnd.BINS) {
                 val o = b * 4
                 val lr = framePacked[o].toDouble()
                 val li = framePacked[o + 1].toDouble()

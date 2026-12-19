@@ -1,6 +1,7 @@
 package io.github.wluhwluh.separation.core.runtime
 
 import io.github.wluhwluh.separation.core.dsp.AudioFormatGate
+import java.nio.ByteBuffer
 
 /**
  * Isolated [SourceSeparationInferenceSession] slice mapped onto a dedicated subset of slots inside
@@ -9,12 +10,17 @@ import io.github.wluhwluh.separation.core.dsp.AudioFormatGate
  * Why this exists: mapping each concurrent stream to disjoint slot indices lets multiple
  * [io.github.wluhwluh.separation.core.dsp.CausalStreamingSeparationEngine] instances share one
  * native interpreter, one model weight allocation, and one XNNPACK thread pool without disturbing
- * another active stream's recurrent cache on reset or release.
+ * another active stream's recurrent cache or native DSP state on reset or release.
  */
 class SlicedInferenceSessionView internal constructor(
     private val delegate: SourceSeparationInferenceSession,
     private val leasedSlots: IntArray,
-) : SourceSeparationInferenceSession {
+) : SourceSeparationInferenceSession, NativeBlockDspSession {
+
+    private val nativeDelegate: NativeBlockDspSession? = delegate as? NativeBlockDspSession
+
+    override val supportsNativeBlockDsp: Boolean
+        get() = nativeDelegate?.supportsNativeBlockDsp == true
 
     val leasedSlotCount: Int
         get() = leasedSlots.size
@@ -47,6 +53,40 @@ class SlicedInferenceSessionView internal constructor(
             "pairIndex $pairIndex out of leased range 0 until ${leasedSlots.size}"
         }
         delegate.runPair(leasedSlots[pairIndex], packedInput, envInput, vocalOutput)
+    }
+
+    override fun primePairHistory44kDirect(
+        pairIndex: Int,
+        stereoInDirect: ByteBuffer,
+        inputOffsetFrames: Int,
+        frameCount: Int,
+    ) {
+        require(pairIndex in leasedSlots.indices) {
+            "pairIndex $pairIndex out of leased range 0 until ${leasedSlots.size}"
+        }
+        checkNotNull(nativeDelegate) { "Underlying session does not support native block DSP" }
+            .primePairHistory44kDirect(leasedSlots[pairIndex], stereoInDirect, inputOffsetFrames, frameCount)
+    }
+
+    override fun processPairBlock44kDirect(
+        pairIndex: Int,
+        stereoInDirect: ByteBuffer,
+        vocalOutDirect: ByteBuffer,
+        accompOutDirect: ByteBuffer?,
+    ): Boolean {
+        require(pairIndex in leasedSlots.indices) {
+            "pairIndex $pairIndex out of leased range 0 until ${leasedSlots.size}"
+        }
+        return checkNotNull(nativeDelegate) { "Underlying session does not support native block DSP" }
+            .processPairBlock44kDirect(leasedSlots[pairIndex], stereoInDirect, vocalOutDirect, accompOutDirect)
+    }
+
+    override fun createNativeResampler(
+        inSampleRateHz: Int,
+        outSampleRateHz: Int,
+        channelCount: Int,
+    ): StreamingResampler? {
+        return nativeDelegate?.createNativeResampler(inSampleRateHz, outSampleRateHz, channelCount)
     }
 
     override fun resetPairCache(pairIndex: Int) {

@@ -5,6 +5,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -18,6 +20,7 @@ class PolyphaseSincResamplerTest {
     fun `44_1 kHz bypass is bit-exact with zero latency and zero drain`() {
         val resampler = PolyphaseSincResampler(44_100, 44_100, channelCount = 2)
         assertTrue(resampler.isBypass)
+        assertFalse(resampler.isExactRational)
         assertEquals(0, resampler.halfTaps)
 
         val input = FloatArray(1024 * 2) { i -> sin(i * 0.037).toFloat() }
@@ -29,6 +32,35 @@ class PolyphaseSincResamplerTest {
         assertEquals(0, drained)
         assertEquals(1024L, resampler.totalOutputFrames)
         assertArrayEquals(input, output.copyOf(written * 2), 0.0f)
+    }
+
+    @Test
+    fun `exact rational phase table activates for standard PCM rates and matches Phase 0 golden 48k to 44_1k fixture`() {
+        for ((inSr, outSr) in listOf(
+            48_000 to 44_100,
+            44_100 to 48_000,
+            96_000 to 44_100,
+            44_100 to 96_000,
+            192_000 to 44_100,
+            44_100 to 192_000,
+            32_000 to 44_100,
+            44_100 to 32_000,
+        )) {
+            val r = PolyphaseSincResampler(inSr, outSr, channelCount = 2)
+            assertTrue("Expected exact rational table for $inSr -> $outSr", r.isExactRational)
+        }
+
+        // Prime / non-rational ratio (outStep = 44100 > 640) falls back to 256-phase linear interpolation.
+        val nonRational = PolyphaseSincResampler(44_101, 44_100, channelCount = 2)
+        assertFalse(nonRational.isExactRational)
+
+        // Exact parity against Phase 0 golden 48 kHz -> 44.1 kHz fixture.
+        val mix48k = loadGoldenFloats("golden-v1/stream48k_mix_stereo.f32")
+        val refDown44k = loadGoldenFloats("golden-v1/stream48k_down44k_stereo.f32")
+        val actualDown44k = resampleChunked(48_000, 44_100, 2, mix48k, intArrayOf(1_024, 4_096))
+        assertEquals(refDown44k.size, actualDown44k.size)
+        val snr = snrDb(refDown44k, actualDown44k)
+        assertTrue("48k->44.1k golden parity SNR too low: $snr dB", snr > 120.0)
     }
 
     @Test
@@ -164,17 +196,15 @@ class PolyphaseSincResamplerTest {
         // Step 1: Downsample dry mix to 44.1 kHz
         val mix44 = resampleWhole(srcRate, 44_100, 1, dry96)
 
-        // Step 2: Simulate ideal vocal stem at 44.1 kHz (matching exact continuous-time 1 kHz component)
-        // Note: verify that `mix44` actually contains 1 kHz cleanly and rejected 24 kHz before extraction!
+        // Step 2: Verify 1 kHz integrity and 24 kHz anti-aliasing rejection before extraction
         val trim44 = 200
         val mix44Mid = mix44.copyOfRange(trim44, mix44.size - trim44)
         val mix44Amp1k = goertzelAmplitude(mix44Mid, 44_100.0, 1_000.0)
-        // 24 kHz aliases to 44.1k - 24k = 20.1 kHz if anti-aliasing failed!
         val mix44Alias20p1k = goertzelAmplitude(mix44Mid, 44_100.0, 20_100.0)
         val aliasRejDb = 20.0 * ln(maxOf(mix44Alias20p1k, 1e-12) / maxOf(mix44Amp1k, 1e-12)) / ln(10.0)
         assertTrue("24 kHz aliased into 44.1 kHz domain: ${"%.2f".format(aliasRejDb)} dB", aliasRejDb < -60.0)
 
-        // Extract the 44.1 kHz vocal stem (in real engine: CausalBand5 model output) by resampling true vocal1k
+        // Extract the 44.1 kHz vocal stem (in real engine: BS-LocoRG model output) by resampling true vocal1k
         val vocal44 = resampleWhole(srcRate, 44_100, 1, vocal1k)
 
         // Step 3: Upsample ONLY vocal_44k back to 96 kHz
@@ -193,7 +223,6 @@ class PolyphaseSincResamplerTest {
         }
         assertTrue("Vocal-only residual identity error too high: $maxIdentityErr", maxIdentityErr < 1e-6f)
 
-        // Measure interior frequency components of vocal96 and accomp96
         val trim96 = 512
         val vocalMid = vocal96.copyOfRange(trim96, nFrames - trim96)
         val accompMid = accomp96.copyOfRange(trim96, nFrames - trim96)
@@ -221,6 +250,16 @@ class PolyphaseSincResamplerTest {
             "24 kHz leak into vocal stem=${"%.2f".format(ultraLeakInVocalDb)} dB (expected < -60 dB)",
             ultraLeakInVocalDb < -60.0,
         )
+    }
+
+    private fun loadGoldenFloats(resourcePath: String): FloatArray {
+        val bytes = checkNotNull(javaClass.classLoader?.getResourceAsStream(resourcePath)) {
+            "Missing test resource: $resourcePath"
+        }.use { it.readBytes() }
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+        val out = FloatArray(buf.remaining())
+        buf.get(out)
+        return out
     }
 
     private fun measureSineGainDb(inRate: Int, outRate: Int, freqHz: Double): Double {
@@ -277,7 +316,6 @@ class PolyphaseSincResamplerTest {
         return out.copyOf(outPos * ch)
     }
 
-    /** Estimates sub-sample lag between [ref] and [test] via 3-point parabolic fit around zero-lag cross-correlation. */
     private fun estimateSubsampleLag(ref: FloatArray, test: FloatArray): Double {
         fun xcorr(shift: Int): Double {
             var acc = 0.0
@@ -296,7 +334,6 @@ class PolyphaseSincResamplerTest {
         return 0.5 * (rMinus - rPlus) / denom
     }
 
-    /** Single-frequency DFT amplitude with Hann window (exact peak amplitude for a steady sine wave). */
     private fun goertzelAmplitude(samples: FloatArray, sampleRate: Double, freqHz: Double): Double {
         val n = samples.size
         var re = 0.0

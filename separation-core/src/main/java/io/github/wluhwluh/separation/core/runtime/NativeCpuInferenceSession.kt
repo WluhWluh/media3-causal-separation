@@ -3,23 +3,123 @@ package io.github.wluhwluh.separation.core.runtime
 import io.github.wluhwluh.separation.core.dsp.AudioFormatGate
 import io.github.wluhwluh.separation.core.local.TfliteFlatBufferContractInspector
 import io.github.wluhwluh.separation.core.local.TfliteModelCheckResult
+import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
 import io.github.wluhwluh.separation.core.model.SessionCreationException
 import io.github.wluhwluh.separation.core.model.SessionCreationFailureReason
 import kotlinx.coroutines.CancellationException
 import java.io.File
+import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Single-interpreter, multi-slot CPU inference session backed by the native XNNPACK runtime.
+ * Native C++ NEON/SSE2 rational polyphase Kaiser-sinc resampler backed by `libbs_locorg_cpu.so`.
+ */
+internal class NativePolyphaseResampler(
+    override val inSampleRateHz: Int,
+    override val outSampleRateHz: Int,
+    override val channelCount: Int,
+    private val nativeBridge: BsLocoRgNativeBridge,
+) : StreamingResampler {
+    private val nativeHandle = AtomicLong(
+        nativeBridge.resamplerCreate(inSampleRateHz, outSampleRateHz, channelCount).also { h ->
+            check(h != 0L) {
+                "Failed to create native resampler ($inSampleRateHz -> $outSampleRateHz, ch=$channelCount)"
+            }
+        },
+    )
+
+    override val isBypass: Boolean = (inSampleRateHz == outSampleRateHz)
+    override val halfTaps: Int = nativeBridge.resamplerGetHalfTaps(nativeHandle.get())
+    override val supportsDirectBuffers: Boolean = true
+
+    override fun reset() {
+        nativeBridge.resamplerReset(requireOpenHandle())
+    }
+
+    override fun maxOutputFrames(inputFrames: Int): Int {
+        return nativeBridge.resamplerMaxOutputFrames(requireOpenHandle(), inputFrames)
+    }
+
+    override fun maxDrainOutputFrames(): Int {
+        return nativeBridge.resamplerMaxDrainOutputFrames(requireOpenHandle())
+    }
+
+    override fun process(
+        input: FloatArray,
+        inputFrames: Int,
+        output: FloatArray,
+        inputOffsetFrames: Int,
+        outputOffsetFrames: Int,
+    ): Int {
+        return nativeBridge.resamplerProcess(
+            resamplerHandle = requireOpenHandle(),
+            input = input,
+            inputOffsetFrames = inputOffsetFrames,
+            inputFrames = inputFrames,
+            output = output,
+            outputOffsetFrames = outputOffsetFrames,
+        )
+    }
+
+    override fun drain(output: FloatArray, outputOffsetFrames: Int): Int {
+        return nativeBridge.resamplerDrain(
+            resamplerHandle = requireOpenHandle(),
+            output = output,
+            outputOffsetFrames = outputOffsetFrames,
+        )
+    }
+
+    override fun processDirect(
+        input: ByteBuffer,
+        inputFrames: Int,
+        output: ByteBuffer,
+        inputOffsetFrames: Int,
+        outputOffsetFrames: Int,
+    ): Int {
+        return nativeBridge.resamplerProcessDirect(
+            resamplerHandle = requireOpenHandle(),
+            input = input,
+            inputOffsetFrames = inputOffsetFrames,
+            inputFrames = inputFrames,
+            output = output,
+            outputOffsetFrames = outputOffsetFrames,
+        )
+    }
+
+    override fun drainDirect(output: ByteBuffer, outputOffsetFrames: Int): Int {
+        return nativeBridge.resamplerDrainDirect(
+            resamplerHandle = requireOpenHandle(),
+            output = output,
+            outputOffsetFrames = outputOffsetFrames,
+        )
+    }
+
+    override fun close() {
+        val h = nativeHandle.getAndSet(0L)
+        if (h != 0L) {
+            nativeBridge.resamplerDestroy(h)
+        }
+    }
+
+    private fun requireOpenHandle(): Long {
+        val h = nativeHandle.get()
+        check(h != 0L) { "NativePolyphaseResampler is already closed" }
+        return h
+    }
+}
+
+/**
+ * Single-interpreter, multi-slot CPU inference session backed by `libbs_locorg_cpu.so`.
  *
- * Maintains a single native XNNPACK interpreter and manages per-slot recurrent cache storage
- * (`1..24` channel-pair slots, dynamic cache length) through the native session handle.
+ * Maintains a single native XNNPACK interpreter with zero-copy cache ping-pong (`1..24` channel-pair
+ * slots) and integrated C++ NEON/SSE2 STFT/WOLA/`lr_rel`/resampler acceleration.
  */
 class NativeCpuInferenceSession private constructor(
     override val actualCpuThreads: Int,
     handle: Long,
-    private val nativeBridge: BsTfcTdfNativeBridge,
-) : SourceSeparationInferenceSession {
+    private val nativeBridge: BsLocoRgNativeBridge,
+    override val supportsNativeBlockDsp: Boolean = true,
+) : SourceSeparationInferenceSession, NativeBlockDspSession {
 
     private val nativeHandle = AtomicLong(handle)
     private var currentPairCount: Int = MIN_PAIR_COUNT
@@ -30,6 +130,21 @@ class NativeCpuInferenceSession private constructor(
     fun executionPlanNodes(): Int {
         val handle = requireOpenHandle()
         return nativeBridge.getExecutionPlanNodes(handle)
+    }
+
+    fun isFp16InferenceActive(): Boolean {
+        val handle = requireOpenHandle()
+        return nativeBridge.isFp16InferenceActive(handle)
+    }
+
+    fun envFloatCount(): Int {
+        val handle = requireOpenHandle()
+        return nativeBridge.getEnvFloatCount(handle)
+    }
+
+    fun cacheFloatCount(): Int {
+        val handle = requireOpenHandle()
+        return nativeBridge.getCacheFloatCount(handle)
     }
 
     override fun configurePairCount(pairCount: Int) {
@@ -75,6 +190,58 @@ class NativeCpuInferenceSession private constructor(
         nativeBridge.runPair(handle, pairIndex, packedInput, envInput, vocalOutput)
     }
 
+    override fun primePairHistory44kDirect(
+        pairIndex: Int,
+        stereoInDirect: ByteBuffer,
+        inputOffsetFrames: Int,
+        frameCount: Int,
+    ) {
+        val handle = requireOpenHandle()
+        require(pairIndex in 0 until currentPairCount) {
+            "pairIndex $pairIndex out of active range 0 until $currentPairCount"
+        }
+        nativeBridge.primePairHistory44kDirect(
+            handle = handle,
+            pairIndex = pairIndex,
+            stereoIn = stereoInDirect,
+            inputOffsetFrames = inputOffsetFrames,
+            frameCount = frameCount,
+        )
+    }
+
+    override fun processPairBlock44kDirect(
+        pairIndex: Int,
+        stereoInDirect: ByteBuffer,
+        vocalOutDirect: ByteBuffer,
+        accompOutDirect: ByteBuffer?,
+    ): Boolean {
+        val handle = requireOpenHandle()
+        require(pairIndex in 0 until currentPairCount) {
+            "pairIndex $pairIndex out of active range 0 until $currentPairCount"
+        }
+        return nativeBridge.processPairBlock44kDirect(
+            handle = handle,
+            pairIndex = pairIndex,
+            stereoIn = stereoInDirect,
+            vocalOut = vocalOutDirect,
+            accompOut = accompOutDirect,
+        )
+    }
+
+    override fun createNativeResampler(
+        inSampleRateHz: Int,
+        outSampleRateHz: Int,
+        channelCount: Int,
+    ): StreamingResampler? {
+        if (!supportsNativeBlockDsp) return null
+        return NativePolyphaseResampler(
+            inSampleRateHz = inSampleRateHz,
+            outSampleRateHz = outSampleRateHz,
+            channelCount = channelCount,
+            nativeBridge = nativeBridge,
+        )
+    }
+
     override fun resetPairCache(pairIndex: Int) {
         val handle = requireOpenHandle()
         require(pairIndex in 0 until currentPairCount) {
@@ -103,10 +270,10 @@ class NativeCpuInferenceSession private constructor(
 
     companion object {
         const val MIN_PAIR_COUNT = 1
-        const val MAX_PAIR_COUNT = AudioFormatGate.MAX_CHANNEL_COUNT // 24
-        const val PACKED_FLOAT_COUNT = 1 * 8 * 1_024 * 4             // 32,768
-        const val ENV_FLOAT_COUNT = 1 * 8 * 128 * 4                  // 4,096
-        const val VOCAL_FLOAT_COUNT = 1 * 8 * 1_024 * 4              // 32,768
+        const val MAX_PAIR_COUNT = AudioFormatGate.MAX_CHANNEL_COUNT           // 24
+        const val PACKED_FLOAT_COUNT = 1 * 8 * BsLocoRgModelContract.BINS * 4  // 32,768
+        const val ENV_FLOAT_COUNT = 1 * 8 * BsLocoRgModelContract.ENV_BANDS * 4 // 1,280
+        const val VOCAL_FLOAT_COUNT = 1 * 8 * BsLocoRgModelContract.BINS * 4   // 32,768
 
         internal fun validateModelContractOrThrow(modelFile: File) {
             when (val check = TfliteFlatBufferContractInspector.inspect(modelFile)) {
@@ -131,7 +298,8 @@ class NativeCpuInferenceSession private constructor(
         internal fun create(
             modelFile: File,
             numThreads: Int,
-            nativeBridge: BsTfcTdfNativeBridge = DefaultBsTfcTdfNativeBridge,
+            nativeBridge: BsLocoRgNativeBridge = DefaultBsLocoRgNativeBridge,
+            supportsNativeBlockDsp: Boolean = true,
         ): NativeCpuInferenceSession {
             validateModelContractOrThrow(modelFile)
 
@@ -167,6 +335,7 @@ class NativeCpuInferenceSession private constructor(
                 actualCpuThreads = safeThreads,
                 handle = handle,
                 nativeBridge = nativeBridge,
+                supportsNativeBlockDsp = supportsNativeBlockDsp,
             )
         }
     }

@@ -1,5 +1,6 @@
 package io.github.wluhwluh.separation.core.dsp
 
+import io.github.wluhwluh.separation.core.runtime.StreamingResampler
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -9,14 +10,22 @@ import kotlin.math.sqrt
 /**
  * Immutable polyphase Kaiser-windowed sinc filter table shared across resampler instances with
  * identical rate/filter parameters.
+ *
+ * When `outStep <= MAX_EXACT_RATIONAL_OUT_STEP` (`640`, covering all standard PCM rates in
+ * `16..192 kHz` <-> `44.1 kHz`), precomputes the exact discrete rational phase rows eliminating
+ * inner-loop `alpha` interpolation and dual-row fetches. Falls back to `numPhases + 1` linearly
+ * interpolated rows for arbitrary non-rational ratios.
  */
 internal class PolyphaseKernelTable private constructor(
     val halfTaps: Int,
     val numTaps: Int,
     val numPhases: Int,
+    val exactRational: Boolean,
     val weights: FloatArray,
 ) {
     companion object {
+        const val MAX_EXACT_RATIONAL_OUT_STEP = 640
+
         fun build(
             inSampleRateHz: Int,
             outSampleRateHz: Int,
@@ -24,6 +33,7 @@ internal class PolyphaseKernelTable private constructor(
             numPhases: Int,
             kaiserBeta: Double,
             cutoffScale: Double,
+            outStep: Long,
         ): PolyphaseKernelTable {
             val ratio = minOf(1.0, outSampleRateHz.toDouble() / inSampleRateHz.toDouble())
             val halfTaps = ceil(baseHalfTaps.toDouble() / ratio).toInt().coerceAtLeast(1)
@@ -31,47 +41,77 @@ internal class PolyphaseKernelTable private constructor(
             val fc = ratio * cutoffScale
             val halfWindow = halfTaps + 0.5
             val invI0Beta = 1.0 / besselI0(kaiserBeta)
-
-            val weights = FloatArray((numPhases + 1) * numTaps)
             val row = DoubleArray(numTaps)
 
+            if (outStep in 1L..MAX_EXACT_RATIONAL_OUT_STEP.toLong()) {
+                val phases = outStep.toInt()
+                val weights = FloatArray(phases * numTaps)
+                val minRem = -(outStep and 1L.inv())
+                val invDenom = 1.0 / (outStep * 2L).toDouble()
+                for (p in 0 until phases) {
+                    val rem = minRem + p.toLong() * 2L
+                    val mu = rem.toDouble() * invDenom
+                    fillKaiserRow(mu, halfTaps, numTaps, fc, halfWindow, kaiserBeta, invI0Beta, row, weights, p * numTaps)
+                }
+                return PolyphaseKernelTable(
+                    halfTaps = halfTaps,
+                    numTaps = numTaps,
+                    numPhases = phases,
+                    exactRational = true,
+                    weights = weights,
+                )
+            }
+
+            val weights = FloatArray((numPhases + 1) * numTaps)
             for (p in 0..numPhases) {
                 val mu = -0.5 + p.toDouble() / numPhases.toDouble()
-                var sum = 0.0
-                for (k in 0 until numTaps) {
-                    val j = k - halfTaps
-                    val d = mu - j
-                    val x = d / halfWindow
-                    val rad = maxOf(0.0, 1.0 - x * x)
-                    val window = besselI0(kaiserBeta * sqrt(rad)) * invI0Beta
-                    val sinc = normalizedSinc(fc * d)
-                    val h = fc * sinc * window
-                    row[k] = h
-                    sum += h
-                }
-                // Normalize each phase row to exact unity DC gain (zero DC ripple across phases).
-                val invSum = if (abs(sum) > 1e-12) 1.0 / sum else 1.0
-                val base = p * numTaps
-                for (k in 0 until numTaps) {
-                    weights[base + k] = (row[k] * invSum).toFloat()
-                }
+                fillKaiserRow(mu, halfTaps, numTaps, fc, halfWindow, kaiserBeta, invI0Beta, row, weights, p * numTaps)
             }
             return PolyphaseKernelTable(
                 halfTaps = halfTaps,
                 numTaps = numTaps,
                 numPhases = numPhases,
+                exactRational = false,
                 weights = weights,
             )
         }
 
-        /** Normalized sinc `sin(pi * x) / (pi * x)` with `sinc(0) = 1`. */
+        private fun fillKaiserRow(
+            mu: Double,
+            halfTaps: Int,
+            numTaps: Int,
+            fc: Double,
+            halfWindow: Double,
+            kaiserBeta: Double,
+            invI0Beta: Double,
+            row: DoubleArray,
+            weights: FloatArray,
+            base: Int,
+        ) {
+            var sum = 0.0
+            for (k in 0 until numTaps) {
+                val j = k - halfTaps
+                val d = mu - j
+                val x = d / halfWindow
+                val rad = maxOf(0.0, 1.0 - x * x)
+                val window = besselI0(kaiserBeta * sqrt(rad)) * invI0Beta
+                val sinc = normalizedSinc(fc * d)
+                val h = fc * sinc * window
+                row[k] = h
+                sum += h
+            }
+            val invSum = if (abs(sum) > 1e-12) 1.0 / sum else 1.0
+            for (k in 0 until numTaps) {
+                weights[base + k] = (row[k] * invSum).toFloat()
+            }
+        }
+
         private fun normalizedSinc(x: Double): Double {
             if (abs(x) < 1e-12) return 1.0
             val px = PI * x
             return sin(px) / px
         }
 
-        /** Zeroth-order modified Bessel function of the first kind `I0(x)` to double precision. */
         private fun besselI0(x: Double): Double {
             val halfX = 0.5 * x
             var sum = 1.0
@@ -88,27 +128,15 @@ internal class PolyphaseKernelTable private constructor(
 }
 
 /**
- * Streaming, zero-phase-bias polyphase Kaiser-windowed sinc resampler for arbitrary channel counts.
- *
- * Key properties:
- *  - **Bypass**: when `inSampleRateHz == outSampleRateHz`, [process] copies frames directly with
- *    zero latency and zero filtering.
- *  - **Exact continuous-time `t = 0` alignment**: odd symmetric taps (`2 * halfTaps + 1`) centered
- *    at `center = floor(srcPos + 0.5)` with `mu in [-0.5, +0.5)` and `halfTaps` leading zeros mean
- *    output frame `m` samples exact continuous time `t = m / outSampleRateHz` (`< 0.001` sample
- *    phase error). In the vocal-only residual path (`src -> 44.1k -> vocal-only -> src`), `vocal_src[k]` aligns 1:1 with
- *    `dry_src[k]` at index `k` with zero fractional delay bias.
- *  - **Zero long-term phase drift**: advances `srcPos` using `gcd`-reduced exact rational integer
- *    arithmetic (`inStep / outStep`) instead of accumulating floating-point steps.
- *  - **Allocation-free steady state**: internal sliding history grows once to fit caller chunks and
- *    reuses all scratch buffers thereafter.
+ * Pure-Kotlin streaming, zero-phase-bias polyphase Kaiser-windowed sinc resampler for `1..24`
+ * channels (matches C++ `bs_locorg_resampler.cpp` exact rational phase table + fallback).
  */
 class PolyphaseSincResampler internal constructor(
-    val inSampleRateHz: Int,
-    val outSampleRateHz: Int,
-    val channelCount: Int,
+    override val inSampleRateHz: Int,
+    override val outSampleRateHz: Int,
+    override val channelCount: Int,
     private val kernel: PolyphaseKernelTable?,
-) {
+) : StreamingResampler {
     constructor(
         inSampleRateHz: Int,
         outSampleRateHz: Int,
@@ -131,6 +159,7 @@ class PolyphaseSincResampler internal constructor(
             require(numPhases >= 16) { "numPhases must be >= 16, got $numPhases" }
             require(kaiserBeta >= 0.0) { "kaiserBeta must be >= 0, got $kaiserBeta" }
             require(cutoffScale in 0.1..1.0) { "cutoffScale must be in [0.1, 1.0], got $cutoffScale" }
+            val g = gcd(inSampleRateHz.toLong(), outSampleRateHz.toLong())
             PolyphaseKernelTable.build(
                 inSampleRateHz = inSampleRateHz,
                 outSampleRateHz = outSampleRateHz,
@@ -138,6 +167,7 @@ class PolyphaseSincResampler internal constructor(
                 numPhases = numPhases,
                 kaiserBeta = kaiserBeta,
                 cutoffScale = cutoffScale,
+                outStep = outSampleRateHz.toLong() / g,
             )
         },
     )
@@ -149,13 +179,12 @@ class PolyphaseSincResampler internal constructor(
         require(channelCount > 0) { "channelCount must be positive, got $channelCount" }
     }
 
-    val isBypass: Boolean = (inSampleRateHz == outSampleRateHz)
-    val halfTaps: Int = kernel?.halfTaps ?: 0
+    override val isBypass: Boolean = (inSampleRateHz == outSampleRateHz)
+    override val halfTaps: Int = kernel?.halfTaps ?: 0
     val numTaps: Int = kernel?.numTaps ?: 1
     val numPhases: Int = kernel?.numPhases ?: 0
+    val isExactRational: Boolean = kernel?.exactRational ?: false
 
-    // Exact rational step: srcPos += inStep / outStep = stepNum / denom,
-    // with signedRem maintained strictly in [-halfDenom, +halfDenom).
     private val inStep: Long
     private val outStep: Long
     private val stepNum: Long
@@ -163,12 +192,10 @@ class PolyphaseSincResampler internal constructor(
     private val halfDenom: Long
     private val invDenom: Double
 
-    // Sliding interleaved history buffer; frame 0 of `history` is global input index `historyStartIndex`.
     private var history: FloatArray
     private var bufferedFrames: Int = 0
     private var historyStartIndex: Long = 0L
 
-    // Exact continuous-time cursor `srcPos = center + signedRem / denom`.
     private var center: Long = 0L
     private var signedRem: Long = 0L
 
@@ -177,7 +204,6 @@ class PolyphaseSincResampler internal constructor(
     var totalOutputFrames: Long = 0L
         private set
 
-    // Reusable per-frame accumulator for channelCount >= 3 (zero allocation on hot path).
     private val channelAcc: FloatArray = if (channelCount >= 3) FloatArray(channelCount) else EMPTY_FLOAT_ARRAY
 
     init {
@@ -194,8 +220,7 @@ class PolyphaseSincResampler internal constructor(
         reset()
     }
 
-    /** Clears all streaming state and restores initial `halfTaps` zero history at `t = 0`. */
-    fun reset() {
+    override fun reset() {
         center = 0L
         signedRem = 0L
         totalInputFrames = 0L
@@ -210,21 +235,18 @@ class PolyphaseSincResampler internal constructor(
         }
     }
 
-    /** Safe upper bound on output frames that [process] can emit for [inputFrames] new input frames. */
-    fun maxOutputFrames(inputFrames: Int): Int {
+    override fun maxOutputFrames(inputFrames: Int): Int {
         require(inputFrames >= 0) { "inputFrames must be >= 0, got $inputFrames" }
         if (inputFrames == 0) return 0
         if (isBypass) return inputFrames
         return ceil((inputFrames + 2).toDouble() * outSampleRateHz.toDouble() / inSampleRateHz.toDouble()).toInt() + 2
     }
 
-    /** Safe upper bound on output frames that [drain] can emit at end-of-stream. */
-    fun maxDrainOutputFrames(): Int {
+    override fun maxDrainOutputFrames(): Int {
         if (isBypass) return 0
         return ceil((halfTaps + 2).toDouble() * outSampleRateHz.toDouble() / inSampleRateHz.toDouble()).toInt() + 2
     }
 
-    /** Exact total output frames emitted across `process(...)` + `drain()` for [totalInFrames] input frames. */
     fun expectedTotalOutputFrames(totalInFrames: Long): Long {
         require(totalInFrames >= 0L) { "totalInFrames must be >= 0" }
         if (totalInFrames == 0L) return 0L
@@ -232,18 +254,12 @@ class PolyphaseSincResampler internal constructor(
         return (totalInFrames * outSampleRateHz.toLong() + inSampleRateHz.toLong() - 1L) / inSampleRateHz.toLong()
     }
 
-    /**
-     * Feeds [inputFrames] interleaved frames from [input] (starting at [inputOffsetFrames]) and
-     * writes all ready resampled frames into [output] (starting at [outputOffsetFrames]).
-     *
-     * @return number of output frames written.
-     */
-    fun process(
+    override fun process(
         input: FloatArray,
         inputFrames: Int,
         output: FloatArray,
-        inputOffsetFrames: Int = 0,
-        outputOffsetFrames: Int = 0,
+        inputOffsetFrames: Int,
+        outputOffsetFrames: Int,
     ): Int {
         require(inputFrames >= 0) { "inputFrames must be >= 0, got $inputFrames" }
         require(inputOffsetFrames >= 0 && outputOffsetFrames >= 0) { "Offsets must be >= 0" }
@@ -283,15 +299,9 @@ class PolyphaseSincResampler internal constructor(
         )
     }
 
-    /**
-     * Flushes all remaining frames buffered by the causal filter window at end-of-stream by
-     * appending zero tail samples, stopping strictly at `t < totalInputFrames / inSampleRateHz`.
-     *
-     * @return number of remaining output frames written.
-     */
-    fun drain(
+    override fun drain(
         output: FloatArray,
-        outputOffsetFrames: Int = 0,
+        outputOffsetFrames: Int,
     ): Int {
         require(outputOffsetFrames >= 0) { "outputOffsetFrames must be >= 0" }
         if (isBypass || totalInputFrames == 0L) return 0
@@ -319,6 +329,7 @@ class PolyphaseSincResampler internal constructor(
         val nTaps = kTable.numTaps
         val hTaps = kTable.halfTaps
         val nPhases = kTable.numPhases
+        val exactRat = kTable.exactRational
         val ch = channelCount
         val hist = history
         val availableEnd = historyStartIndex + bufferedFrames
@@ -327,85 +338,143 @@ class PolyphaseSincResampler internal constructor(
         var emitted = 0
         var outFloatIdx = outputOffsetFrames * ch
 
-        while (true) {
-            if (stopAtEndOfStream) {
-                // Stop once continuous time srcPos >= totalInputFrames (center > N, or center == N && rem >= 0).
-                if (center > totalInputFrames || (center == totalInputFrames && signedRem >= 0L)) {
-                    break
-                }
-            }
-            if (center + hTaps >= availableEnd) {
-                break
-            }
-            require(emitted < maxOutFrames) {
-                "output buffer too short: capacity $maxOutFrames frames exhausted (use maxOutputFrames/maxDrainOutputFrames)"
-            }
-
-            val baseFrame = (center - hTaps - historyStartIndex).toInt()
-            val phasePos = (signedRem.toDouble() * invDenom + 0.5) * nPhases
-            val p0 = phasePos.toInt().coerceIn(0, nPhases - 1)
-            val alpha = (phasePos - p0).toFloat()
-            val row0 = p0 * nTaps
-            val row1 = row0 + nTaps
-
-            when (ch) {
-                1 -> {
-                    var acc = 0.0f
-                    var hIdx = baseFrame
-                    for (k in 0 until nTaps) {
-                        val w0 = weights[row0 + k]
-                        val w = w0 + alpha * (weights[row1 + k] - w0)
-                        acc += hist[hIdx] * w
-                        hIdx++
+        if (exactRat) {
+            while (true) {
+                if (stopAtEndOfStream) {
+                    if (center > totalInputFrames || (center == totalInputFrames && signedRem >= 0L)) {
+                        break
                     }
-                    output[outFloatIdx] = acc
-                    outFloatIdx++
                 }
-                2 -> {
-                    var accL = 0.0f
-                    var accR = 0.0f
-                    var hIdx = baseFrame shl 1
-                    for (k in 0 until nTaps) {
-                        val w0 = weights[row0 + k]
-                        val w = w0 + alpha * (weights[row1 + k] - w0)
-                        accL += hist[hIdx] * w
-                        accR += hist[hIdx + 1] * w
-                        hIdx += 2
-                    }
-                    output[outFloatIdx] = accL
-                    output[outFloatIdx + 1] = accR
-                    outFloatIdx += 2
+                if (center + hTaps >= availableEnd) break
+                require(emitted < maxOutFrames) {
+                    "output buffer too short: capacity $maxOutFrames frames exhausted"
                 }
-                else -> {
-                    val acc = channelAcc
-                    acc.fill(0.0f)
-                    var hIdx = baseFrame * ch
-                    for (k in 0 until nTaps) {
-                        val w0 = weights[row0 + k]
-                        val w = w0 + alpha * (weights[row1 + k] - w0)
-                        for (c in 0 until ch) {
-                            acc[c] += hist[hIdx + c] * w
+
+                val baseFrame = (center - hTaps - historyStartIndex).toInt()
+                val phaseIdx = ((signedRem + halfDenom) shr 1).toInt()
+                val row = phaseIdx * nTaps
+
+                when (ch) {
+                    1 -> {
+                        var acc = 0.0f
+                        var hIdx = baseFrame
+                        for (k in 0 until nTaps) {
+                            acc += hist[hIdx++] * weights[row + k]
                         }
-                        hIdx += ch
+                        output[outFloatIdx++] = acc
                     }
-                    System.arraycopy(acc, 0, output, outFloatIdx, ch)
-                    outFloatIdx += ch
+                    2 -> {
+                        var accL = 0.0f
+                        var accR = 0.0f
+                        var hIdx = baseFrame shl 1
+                        for (k in 0 until nTaps) {
+                            val w = weights[row + k]
+                            accL += hist[hIdx] * w
+                            accR += hist[hIdx + 1] * w
+                            hIdx += 2
+                        }
+                        output[outFloatIdx] = accL
+                        output[outFloatIdx + 1] = accR
+                        outFloatIdx += 2
+                    }
+                    else -> {
+                        val acc = channelAcc
+                        acc.fill(0.0f)
+                        var hIdx = baseFrame * ch
+                        for (k in 0 until nTaps) {
+                            val w = weights[row + k]
+                            for (c in 0 until ch) {
+                                acc[c] += hist[hIdx + c] * w
+                            }
+                            hIdx += ch
+                        }
+                        System.arraycopy(acc, 0, output, outFloatIdx, ch)
+                        outFloatIdx += ch
+                    }
                 }
-            }
 
-            // Advance rational cursor by inStep / outStep, re-normalizing signedRem into [-halfDenom, +halfDenom).
-            signedRem += stepNum
-            if (signedRem >= halfDenom) {
-                val carry = (signedRem + halfDenom) / denom
-                center += carry
-                signedRem -= carry * denom
+                signedRem += stepNum
+                if (signedRem >= halfDenom) {
+                    val carry = (signedRem + halfDenom) / denom
+                    center += carry
+                    signedRem -= carry * denom
+                }
+                emitted++
             }
-            emitted++
+        } else {
+            while (true) {
+                if (stopAtEndOfStream) {
+                    if (center > totalInputFrames || (center == totalInputFrames && signedRem >= 0L)) {
+                        break
+                    }
+                }
+                if (center + hTaps >= availableEnd) break
+                require(emitted < maxOutFrames) {
+                    "output buffer too short: capacity $maxOutFrames frames exhausted"
+                }
+
+                val baseFrame = (center - hTaps - historyStartIndex).toInt()
+                val phasePos = (signedRem.toDouble() * invDenom + 0.5) * nPhases
+                val p0 = phasePos.toInt().coerceIn(0, nPhases - 1)
+                val alpha = (phasePos - p0).toFloat()
+                val row0 = p0 * nTaps
+                val row1 = row0 + nTaps
+
+                when (ch) {
+                    1 -> {
+                        var acc = 0.0f
+                        var hIdx = baseFrame
+                        for (k in 0 until nTaps) {
+                            val w0 = weights[row0 + k]
+                            val w = w0 + alpha * (weights[row1 + k] - w0)
+                            acc += hist[hIdx++] * w
+                        }
+                        output[outFloatIdx++] = acc
+                    }
+                    2 -> {
+                        var accL = 0.0f
+                        var accR = 0.0f
+                        var hIdx = baseFrame shl 1
+                        for (k in 0 until nTaps) {
+                            val w0 = weights[row0 + k]
+                            val w = w0 + alpha * (weights[row1 + k] - w0)
+                            accL += hist[hIdx] * w
+                            accR += hist[hIdx + 1] * w
+                            hIdx += 2
+                        }
+                        output[outFloatIdx] = accL
+                        output[outFloatIdx + 1] = accR
+                        outFloatIdx += 2
+                    }
+                    else -> {
+                        val acc = channelAcc
+                        acc.fill(0.0f)
+                        var hIdx = baseFrame * ch
+                        for (k in 0 until nTaps) {
+                            val w0 = weights[row0 + k]
+                            val w = w0 + alpha * (weights[row1 + k] - w0)
+                            for (c in 0 until ch) {
+                                acc[c] += hist[hIdx + c] * w
+                            }
+                            hIdx += ch
+                        }
+                        System.arraycopy(acc, 0, output, outFloatIdx, ch)
+                        outFloatIdx += ch
+                    }
+                }
+
+                signedRem += stepNum
+                if (signedRem >= halfDenom) {
+                    val carry = (signedRem + halfDenom) / denom
+                    center += carry
+                    signedRem -= carry * denom
+                }
+                emitted++
+            }
         }
 
         totalOutputFrames += emitted
 
-        // Discard history frames strictly older than the leftmost tap needed by the next output frame.
         val drop = (center - hTaps - historyStartIndex).toInt().coerceIn(0, bufferedFrames)
         if (drop > 0) {
             val keep = bufferedFrames - drop
@@ -438,10 +507,6 @@ class PolyphaseSincResampler internal constructor(
 
         private val EMPTY_FLOAT_ARRAY = FloatArray(0)
 
-        /**
-         * Creates a pair/group of resamplers sharing the same precomputed [PolyphaseKernelTable]
-         * (useful for multi-slot engines so 24ch layouts compute the Kaiser table only once).
-         */
         fun createShared(
             inSampleRateHz: Int,
             outSampleRateHz: Int,
@@ -456,6 +521,7 @@ class PolyphaseSincResampler internal constructor(
             val sharedKernel = if (inSampleRateHz == outSampleRateHz) {
                 null
             } else {
+                val g = gcd(inSampleRateHz.toLong(), outSampleRateHz.toLong())
                 PolyphaseKernelTable.build(
                     inSampleRateHz = inSampleRateHz,
                     outSampleRateHz = outSampleRateHz,
@@ -463,6 +529,7 @@ class PolyphaseSincResampler internal constructor(
                     numPhases = numPhases,
                     kaiserBeta = kaiserBeta,
                     cutoffScale = cutoffScale,
+                    outStep = outSampleRateHz.toLong() / g,
                 )
             }
             return Array(count) {

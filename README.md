@@ -4,24 +4,24 @@ Headless, UI-agnostic, real-time causal vocal/accompaniment source separation li
 
 ## Modules
 
-- `:separation-core`: Pure Kotlin causal streaming DSP (`1..24` channels, Kaiser-windowed polyphase Sinc resampler, causal AGC, `0`-offset WOLA), TFLite FlatBuffer I/O contract preflight, model downloader/repository, and self-contained 4-ABI CPU native inference runtime (`bs-tfc-tdf-cpu-runtime`, Apache-2.0). Zero Media3, zero UI, and zero Google Play Services dependencies.
+- `:separation-core`: Causal streaming BS-LocoRG DSP (`1..24` channels, scale-equivariant No-AGC FP32 unit-RMS boundary, `lr_rel` + BS40 transient envelope, `0`-offset WOLA, exact rational polyphase Kaiser-sinc resampler), TFLite FlatBuffer I/O & custom-op contract preflight, model downloader/repository, and self-contained 4-ABI C++ NEON/SSE2 native DSP + XNNPACK runtime (`bs-locorg-cpu-runtime`, Apache-2.0, `~0.96 MiB` gzipped across all 4 ABIs). Zero Media3, zero UI, and zero Google Play Services dependencies.
 - `:separation-media3`: Drop-in Media3 real-time `ForwardingAudioSink` + `TrackSelector` integration preserving downstream `AudioProcessor`s (`ReplayGain`, `Balance`, `SkipSilence`, `Sonic`), `AudioEffect`/EQ sessions, `audioFloatOutput`, gapless transitions, paused in-memory stem/dry remix, paused zero-offset refill, and calibrated low-latency live blend mixing, plus a DI-free headless controller. Zero UI and zero localized string resources.
 
 ## Model Source Policy (Host-Specified)
 
-This library freezes the **model I/O & DSP contract** (`causal-bs-tfc-tdf-v7`), **without hardcoding any default model download URL or SHA-256**. Host applications must explicitly supply a `PinnedReleaseModelSpec` (or pass `null` when supporting only custom URL / local file import).
+This library freezes the **model I/O, custom-op, and DSP contract** (`causal-bs-locorg-v1`), **without hardcoding any default model download URL or SHA-256**. Host applications must explicitly supply a `PinnedReleaseModelSpec` (or pass `null` when supporting only custom URL / local file import).
 
-Recommended compatible model releases are published at **`https://github.com/WluhWluh/causal-bs-tfc-tdf`**, for example:
+Models must be exported with `--runtime-preset custom` (containing single-partition `BsLocoRGMinGruScan` and `BsLocoRGRope` ops), for example:
 
 ```kotlin
 val modelSpec = PinnedReleaseModelSpec(
-    modelId = "pool539-200k-fp16",
-    contractId = CausalBand5ModelContract.CONTRACT_ID,
-    releaseTag = "v1.0.0",
-    assetFileName = "pool539-200k-fp16.tflite",
-    primaryUrl = "https://github.com/WluhWluh/causal-bs-tfc-tdf/releases/download/v1.0.0/pool539-200k-fp16.tflite",
-    expectedByteSize = 2_608_148L,
-    expectedSha256 = "8ee06e8d67d803c30f4068b4267abfc7517fee0b1ece410e10da95f8b247ecd2",
+    modelId = "unified-200kT-p3-custom-fp16",
+    contractId = BsLocoRgModelContract.CONTRACT_ID,
+    releaseTag = "v2.0.0",
+    assetFileName = "unified-200kT-p3-custom-fp16.tflite",
+    primaryUrl = "https://example.com/releases/download/v2.0.0/unified-200kT-p3-custom-fp16.tflite",
+    expectedByteSize = 2_649_928L,
+    expectedSha256 = "5e425ce25227182c5a51db4931dcaa87881146c2cb0bce77879b3881818f1a45",
 )
 ```
 

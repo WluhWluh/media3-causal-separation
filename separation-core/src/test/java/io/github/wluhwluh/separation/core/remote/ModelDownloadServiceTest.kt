@@ -242,7 +242,7 @@ class ModelDownloadServiceTest {
             contractId = "test_contract",
             releaseTag = "v1.0.0",
             assetFileName = "model.tflite",
-            primaryUrl = "https://github.com/WluhWluh/causal-bs-tfc-tdf/releases/download/v1.0.0/model.tflite",
+            primaryUrl = "https://github.com/WluhWluh/bs-locorg/releases/download/v2.0.0/model.tflite",
             expectedByteSize = payload.size.toLong(),
             expectedSha256 = sha256,
         )

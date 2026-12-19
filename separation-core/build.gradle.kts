@@ -27,10 +27,10 @@ android {
             cmake {
                 arguments(
                     "-DANDROID_STL=c++_static",
-                    "-DBS_TFC_TDF_BUILD_CLI=OFF",
-                    "-DBS_TFC_TDF_JNI_PREFIX=Java_io_github_wluhwluh_separation_core_runtime_BsTfcTdfNativeSessionJni",
+                    "-DBS_LOCORG_BUILD_CLI=OFF",
+                    "-DBS_LOCORG_JNI_PREFIX=Java_io_github_wluhwluh_separation_core_runtime_BsLocoRgNativeSessionJni",
                 )
-                targets("bs_tfc_tdf_cpu")
+                targets("bs_locorg_cpu")
             }
         }
     }

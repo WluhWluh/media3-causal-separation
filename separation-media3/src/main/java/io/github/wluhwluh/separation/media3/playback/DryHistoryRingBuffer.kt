@@ -1,7 +1,7 @@
 package io.github.wluhwluh.separation.media3.playback
 
 import io.github.wluhwluh.separation.core.dsp.PcmFloatConverter
-import io.github.wluhwluh.separation.core.model.CausalBand5ModelContract
+import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
 import io.github.wluhwluh.separation.core.model.SeparationAudioFormat
 import java.nio.ByteBuffer
 import kotlin.math.ceil
@@ -304,13 +304,13 @@ internal class DryHistoryRingBuffer {
         }
 
         fun defaultHistoryFrames(sampleRateHz: Int): Int {
-            if (sampleRateHz == CausalBand5ModelContract.SAMPLE_RATE_HZ) {
-                return CausalBand5ModelContract.WOLA_DELAY_SAMPLES
+            if (sampleRateHz == BsLocoRgModelContract.SAMPLE_RATE_HZ) {
+                return BsLocoRgModelContract.WOLA_DELAY_SAMPLES
             }
             val scaled = ceil(
-                CausalBand5ModelContract.WOLA_DELAY_SAMPLES.toDouble() *
+                BsLocoRgModelContract.WOLA_DELAY_SAMPLES.toDouble() *
                     sampleRateHz.toDouble() /
-                    CausalBand5ModelContract.SAMPLE_RATE_HZ.toDouble(),
+                    BsLocoRgModelContract.SAMPLE_RATE_HZ.toDouble(),
             ).toInt()
             return scaled + RESAMPLER_HISTORY_MARGIN_FRAMES
         }

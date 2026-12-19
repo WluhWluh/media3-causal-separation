@@ -12,7 +12,7 @@ import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import io.github.wluhwluh.separation.core.dsp.AudioFormatGate
 import io.github.wluhwluh.separation.core.dsp.AudioFormatValidationResult
 import io.github.wluhwluh.separation.core.dsp.PcmFloatConverter
-import io.github.wluhwluh.separation.core.model.CausalBand5ModelContract
+import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
 import io.github.wluhwluh.separation.core.model.EngineFormatFailureReason
 import io.github.wluhwluh.separation.core.model.PcmEncoding
 import io.github.wluhwluh.separation.core.model.SeparationAudioFormat
@@ -2556,7 +2556,7 @@ internal class SourceSeparationAudioSink(
         const val DEFAULT_ABSORB_LEAD_WAIT_MAX_MS: Long = 50L
         const val DEFAULT_EOS_HARD_TIMEOUT_MS: Long = 2_000L
         const val DEFAULT_PAUSED_REFILL_TARGET_US: Long = 500_000L
-        private const val TARGET_LEAD_AT_44K_FRAMES: Int = CausalBand5ModelContract.BLOCK_SAMPLES * 2 // 8,192
+        private const val TARGET_LEAD_AT_44K_FRAMES: Int = BsLocoRgModelContract.BLOCK_SAMPLES * 2 // 8,192
         private const val MAX_OUT_CHUNK_FRAMES: Int = 2_048
         private const val MAX_ENCODER_DELAY_COMPENSATION_FRAMES: Int = 8_192
         private const val MAX_INNER_POS_AHEAD_TOLERANCE_US: Long = 50_000L
@@ -2583,24 +2583,24 @@ internal class SourceSeparationAudioSink(
         }
 
         internal fun sourceChunkFramesForRate(sampleRateHz: Int): Int {
-            if (sampleRateHz == CausalBand5ModelContract.SAMPLE_RATE_HZ) {
-                return CausalBand5ModelContract.BLOCK_SAMPLES
+            if (sampleRateHz == BsLocoRgModelContract.SAMPLE_RATE_HZ) {
+                return BsLocoRgModelContract.BLOCK_SAMPLES
             }
             return ceil(
-                CausalBand5ModelContract.BLOCK_SAMPLES.toDouble() *
+                BsLocoRgModelContract.BLOCK_SAMPLES.toDouble() *
                     sampleRateHz.toDouble() /
-                    CausalBand5ModelContract.SAMPLE_RATE_HZ.toDouble(),
+                    BsLocoRgModelContract.SAMPLE_RATE_HZ.toDouble(),
             ).toInt()
         }
 
         internal fun targetLeadFramesForRate(sampleRateHz: Int): Int {
-            if (sampleRateHz == CausalBand5ModelContract.SAMPLE_RATE_HZ) {
+            if (sampleRateHz == BsLocoRgModelContract.SAMPLE_RATE_HZ) {
                 return TARGET_LEAD_AT_44K_FRAMES
             }
             return ceil(
                 TARGET_LEAD_AT_44K_FRAMES.toDouble() *
                     sampleRateHz.toDouble() /
-                    CausalBand5ModelContract.SAMPLE_RATE_HZ.toDouble(),
+                    BsLocoRgModelContract.SAMPLE_RATE_HZ.toDouble(),
             ).toInt()
         }
 

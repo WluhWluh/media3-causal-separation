@@ -1,9 +1,10 @@
 package io.github.wluhwluh.separation.core.local
 
-import io.github.wluhwluh.separation.core.model.CausalBand5ModelContract
+import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.nio.charset.StandardCharsets
 
 sealed interface TfliteModelCheckResult {
     data object Compatible : TfliteModelCheckResult
@@ -20,7 +21,12 @@ sealed interface TfliteModelCheckResult {
     ) : TfliteModelCheckResult
 }
 
-/** Reads model I/O metadata before the native CPU runtime enters its model-loading path. */
+/**
+ * Reads TFLite FlatBuffer I/O shapes and operator-code tables before the native CPU runtime
+ * enters its model-loading path, rejecting legacy `v2` (`[1, 8, 128, 4]`), `--runtime-preset
+ * official` (missing custom fused ops), and unsupported third-party models with a clear
+ * [TfliteModelCheckResult.ContractMismatch].
+ */
 object TfliteFlatBufferContractInspector {
 
     fun inspect(modelFile: File): TfliteModelCheckResult {
@@ -75,26 +81,26 @@ object TfliteFlatBufferContractInspector {
             val outputs = vector(subgraph, 2)
                 ?: return TfliteModelCheckResult.ContractMismatch("Subgraph has no outputs")
 
-            if (inputs.size != CausalBand5ModelContract.INPUT_COUNT) {
+            if (inputs.size != BsLocoRgModelContract.INPUT_COUNT) {
                 return TfliteModelCheckResult.ContractMismatch(
-                    "Expected ${CausalBand5ModelContract.INPUT_COUNT} inputs, found ${inputs.size}",
+                    "Expected ${BsLocoRgModelContract.INPUT_COUNT} inputs, found ${inputs.size}",
                 )
             }
-            if (outputs.size != CausalBand5ModelContract.OUTPUT_COUNT) {
+            if (outputs.size != BsLocoRgModelContract.OUTPUT_COUNT) {
                 return TfliteModelCheckResult.ContractMismatch(
-                    "Expected ${CausalBand5ModelContract.OUTPUT_COUNT} outputs, found ${outputs.size}",
+                    "Expected ${BsLocoRgModelContract.OUTPUT_COUNT} outputs, found ${outputs.size}",
                 )
             }
 
             val tensors = vector(subgraph, 0) ?: invalid("Subgraph has no tensor table")
 
-            checkFixedFloatTensor("input", inputs, 0, tensors, CausalBand5ModelContract.INPUT_PACKED_SHAPE)?.let {
+            checkFixedFloatTensor("input", inputs, 0, tensors, BsLocoRgModelContract.INPUT_PACKED_SHAPE)?.let {
                 return it
             }
-            checkFixedFloatTensor("input", inputs, 1, tensors, CausalBand5ModelContract.INPUT_ENV_SHAPE)?.let {
+            checkFixedFloatTensor("input", inputs, 1, tensors, BsLocoRgModelContract.INPUT_ENV_SHAPE)?.let {
                 return it
             }
-            checkFixedFloatTensor("output", outputs, 0, tensors, CausalBand5ModelContract.OUTPUT_VOCAL_SHAPE)?.let {
+            checkFixedFloatTensor("output", outputs, 0, tensors, BsLocoRgModelContract.OUTPUT_VOCAL_SHAPE)?.let {
                 return it
             }
 
@@ -109,7 +115,62 @@ object TfliteFlatBufferContractInspector {
                 )
             }
 
+            inspectOperatorCodes(rootTable)?.let { return it }
+
             return TfliteModelCheckResult.Compatible
+        }
+
+        private fun inspectOperatorCodes(rootTable: Int): TfliteModelCheckResult.ContractMismatch? {
+            val opCodes = vector(rootTable, 1)
+                ?: return TfliteModelCheckResult.ContractMismatch(
+                    "Model has no operator_codes table (missing required BS-LocoRG custom ops)",
+                )
+            if (opCodes.size == 0) {
+                return TfliteModelCheckResult.ContractMismatch(
+                    "Model operator_codes table is empty (missing required BS-LocoRG custom ops)",
+                )
+            }
+
+            val foundCustomOps = HashSet<String>(4)
+            for (i in 0 until opCodes.size) {
+                val opCodeTable = tableAt(opCodes, i)
+                // OperatorCode vtable: field 0 = deprecated_builtin_code (int8),
+                // field 1 = custom_code (string), field 2 = version (int32),
+                // field 3 = builtin_code (int32).
+                val depField = tableField(opCodeTable, 0, 1)
+                val depCode = if (depField != null) byteAt(depField).toByte().toInt() else 0
+                val bcField = tableField(opCodeTable, 3, 4)
+                val builtinCode = if (bcField != null) intAt(bcField) else 0
+                val effectiveCode = maxOf(builtinCode, depCode)
+
+                if (effectiveCode == BsLocoRgModelContract.BUILTIN_OP_CUSTOM) {
+                    val customName = readStringField(opCodeTable, 1)
+                    if (customName.isNullOrEmpty()) {
+                        return TfliteModelCheckResult.ContractMismatch(
+                            "OperatorCode[$i] is CUSTOM without a custom_code name",
+                        )
+                    }
+                    if (customName !in BsLocoRgModelContract.REQUIRED_CUSTOM_OPS) {
+                        return TfliteModelCheckResult.ContractMismatch(
+                            "Unsupported custom operator '$customName' (allowed: ${BsLocoRgModelContract.REQUIRED_CUSTOM_OPS.sorted()})",
+                        )
+                    }
+                    foundCustomOps.add(customName)
+                } else if (effectiveCode !in BsLocoRgModelContract.ALLOWED_BUILTIN_OP_CODES) {
+                    return TfliteModelCheckResult.ContractMismatch(
+                        "Unsupported TFLite builtin operator code $effectiveCode at operator_codes[$i]",
+                    )
+                }
+            }
+
+            val missing = BsLocoRgModelContract.REQUIRED_CUSTOM_OPS - foundCustomOps
+            if (missing.isNotEmpty()) {
+                return TfliteModelCheckResult.ContractMismatch(
+                    "Model is missing required BS-LocoRG custom runtime ops: ${missing.sorted()} " +
+                        "(export with --runtime-preset custom)",
+                )
+            }
+            return null
         }
 
         private fun checkFixedFloatTensor(
@@ -154,7 +215,7 @@ object TfliteFlatBufferContractInspector {
                 )
             }
 
-            val maxElements = CausalBand5ModelContract.MAX_CACHE_FLOAT_COUNT.toLong()
+            val maxElements = BsLocoRgModelContract.MAX_CACHE_FLOAT_COUNT.toLong()
             var elementCount = 1L
             for (dimension in 0 until shape.size) {
                 val dimSize = intAt(vectorElement(shape, dimension))
@@ -204,6 +265,22 @@ object TfliteFlatBufferContractInspector {
                     TfliteModelCheckResult.ContractMismatch("$kind[$index] has no shape"),
                 )
             return ShapeOutcome.Valid(shape)
+        }
+
+        private fun readStringField(table: Int, fieldIndex: Int): String? {
+            val field = tableField(table, fieldIndex, 4) ?: return null
+            val strStart = relativeTarget(field)
+            val length = uintAt(strStart)
+            if (length > MAX_CUSTOM_OP_NAME_BYTES) {
+                invalid("FlatBuffer string exceeds safe length limit")
+            }
+            val dataStart = checkedOffset(strStart.toLong() + 4L)
+            val lenInt = length.toInt()
+            requireRange(dataStart, lenInt)
+            val bytes = ByteArray(lenInt)
+            file.seek(dataStart.toLong())
+            file.readFully(bytes)
+            return String(bytes, StandardCharsets.UTF_8)
         }
 
         private fun vector(table: Int, fieldIndex: Int): Vector? {
@@ -342,6 +419,10 @@ object TfliteFlatBufferContractInspector {
         ): Long = when (this) {
             is CacheCountOutcome.Valid -> count
             is CacheCountOutcome.Mismatch -> onMismatch(error)
+        }
+
+        private companion object {
+            const val MAX_CUSTOM_OP_NAME_BYTES = 1_024L
         }
     }
 }

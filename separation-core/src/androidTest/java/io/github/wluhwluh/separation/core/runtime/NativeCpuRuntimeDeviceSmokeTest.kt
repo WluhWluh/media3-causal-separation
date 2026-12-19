@@ -6,7 +6,7 @@ import android.os.Process
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import io.github.wluhwluh.separation.core.model.CausalBand5ModelContract
+import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
 import io.github.wluhwluh.separation.core.model.HashMatchStatus
 import io.github.wluhwluh.separation.core.model.LocalModelState
 import io.github.wluhwluh.separation.core.model.ModelTransferState
@@ -24,6 +24,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 @RunWith(AndroidJUnit4::class)
 class NativeCpuRuntimeDeviceSmokeTest {
@@ -41,9 +43,14 @@ class NativeCpuRuntimeDeviceSmokeTest {
         val initialModelState = withContext(Dispatchers.Main) { repository.inspectLocalModel() }
         assertEquals(LocalModelState.Missing, initialModelState)
 
-        val officialDownload = repository.downloadOfficialModel()
-        assertTrue("Official download failed: ${officialDownload.exceptionOrNull()}", officialDownload.isSuccess)
-        val downloadedState = officialDownload.getOrThrow()
+        val stagedFp16 = File(targetContext.cacheDir, TEST_OFFICIAL_SPEC.assetFileName)
+        val primaryResult = if (stagedFp16.isFile && stagedFp16.length() == TEST_OFFICIAL_SPEC.expectedByteSize) {
+            repository.importLocalModel(Uri.fromFile(stagedFp16))
+        } else {
+            repository.downloadOfficialModel()
+        }
+        assertTrue("FP16 model acquisition failed: ${primaryResult.exceptionOrNull()}", primaryResult.isSuccess)
+        val downloadedState = primaryResult.getOrThrow()
         assertEquals(HashMatchStatus.MATCHES_PINNED, downloadedState.hashMatchStatus)
         assertEquals(TEST_OFFICIAL_SPEC.expectedByteSize, downloadedState.byteSize)
         assertEquals(targetContext.noBackupFilesDir, downloadedState.file.parentFile?.parentFile)
@@ -77,6 +84,22 @@ class NativeCpuRuntimeDeviceSmokeTest {
             val failure = failedSession.exceptionOrNull() as? SessionCreationException
             assertEquals(SessionCreationFailureReason.INVALID_TFLITE_FORMAT, failure?.reason)
 
+            // Verify real legacy v2 and official-preset BS-LocoRG models are rejected cleanly on device.
+            for (rejectedName in listOf(LEGACY_V2_FILE_NAME, OFFICIAL_PRESET_FILE_NAME)) {
+                val stagedRejected = File(targetContext.cacheDir, rejectedName)
+                if (stagedRejected.isFile) {
+                    val rejectedSession = provider.createSession(stagedRejected)
+                    assertTrue("Expected preflight rejection for $rejectedName", rejectedSession.isFailure)
+                    val rejErr = rejectedSession.exceptionOrNull() as? SessionCreationException
+                    assertEquals(
+                        "Expected MODEL_CONTRACT_MISMATCH for $rejectedName, got ${rejErr?.reason}: ${rejErr?.message}",
+                        SessionCreationFailureReason.MODEL_CONTRACT_MISMATCH,
+                        rejErr?.reason,
+                    )
+                    Log.i(TAG, "[${currentProcessAbi()}] Preflight cleanly rejected $rejectedName: ${rejErr?.message}")
+                }
+            }
+
             val recoveredImport = repository.importLocalModel(Uri.fromFile(backupFp16File))
             assertTrue("Recovery FP16 import failed", recoveredImport.isSuccess)
             val recoveredState = recoveredImport.getOrThrow()
@@ -107,16 +130,31 @@ class NativeCpuRuntimeDeviceSmokeTest {
         cpuSession!!
         try {
             assertEquals("Unexpected CPU thread count on $abi", expectedThreads, cpuSession.actualCpuThreads)
-            assertEquals("Expected single fused XNNPACK execution plan node", 1, cpuSession.executionPlanNodes())
-            Log.i(TAG, "[$abi] NativeCpuInferenceSession ready: threads=${cpuSession.actualCpuThreads} nodes=${cpuSession.executionPlanNodes()} model=${modelFile.name}")
+            assertTrue("Expected non-empty execution plan", cpuSession.executionPlanNodes() >= 1)
+            assertEquals(NativeCpuInferenceSession.ENV_FLOAT_COUNT, cpuSession.envFloatCount())
+            assertEquals(BsLocoRgModelContract.CACHE_FLOAT_COUNT, cpuSession.cacheFloatCount())
+            Log.i(
+                TAG,
+                "[$abi] NativeCpuInferenceSession ready: threads=${cpuSession.actualCpuThreads} nodes=${cpuSession.executionPlanNodes()} fp16=${cpuSession.isFp16InferenceActive()} model=${modelFile.name}",
+            )
 
             val packedInput = FloatArray(NativeCpuInferenceSession.PACKED_FLOAT_COUNT)
             val envInput = FloatArray(NativeCpuInferenceSession.ENV_FLOAT_COUNT)
             val vocalOutput = FloatArray(NativeCpuInferenceSession.VOCAL_FLOAT_COUNT)
 
-            // 1P stereo baseline
+            // 1P stereo baseline (tensor API)
             cpuSession.runPair(0, packedInput, envInput, vocalOutput)
             assertTrue("Non-finite sample in 1P vocalOutput", vocalOutput.all { it.isFinite() })
+
+            // Direct ByteBuffer integrated C++ SIMD block DSP smoke
+            val stereoBytes = BsLocoRgModelContract.BLOCK_SAMPLES * 2 * Float.SIZE_BYTES
+            val inDirect = ByteBuffer.allocateDirect(stereoBytes).order(ByteOrder.nativeOrder())
+            val vDirect = ByteBuffer.allocateDirect(stereoBytes).order(ByteOrder.nativeOrder())
+            val aDirect = ByteBuffer.allocateDirect(stereoBytes).order(ByteOrder.nativeOrder())
+            cpuSession.resetCaches()
+            cpuSession.primePairHistory44kDirect(0, inDirect, 0, BsLocoRgModelContract.WOLA_DELAY_SAMPLES)
+            val recovered = cpuSession.processPairBlock44kDirect(0, inDirect, vDirect, aDirect)
+            assertFalse("Unexpected non-finite recovery on silent direct block", recovered)
 
             // Expand 1P -> 3P (5.1) -> resetPairCache(1) -> 6P (7.1.4) -> shrink back to 1P without rebuild
             cpuSession.configurePairCount(3)
@@ -152,18 +190,20 @@ class NativeCpuRuntimeDeviceSmokeTest {
 
     companion object {
         private const val TAG = "NativeCpuSmokeTest"
-        private const val FP32_FILE_NAME = "pool539-200k-fp32.tflite"
-        private const val FP32_BYTE_SIZE = 5_095_040L
-        private const val FP32_SHA256 = "3f4737864a943fd34bf91e6ea0b68594e989a79578f048a5ecbfa049fe73e854"
+        private const val FP32_FILE_NAME = "unified-200kT-p3-custom-fp32.tflite"
+        private const val FP32_BYTE_SIZE = 5_085_528L
+        private const val FP32_SHA256 = "4842765d354cff516120e6c5a9986ec91cbb7f98129177557527d2cca006d71d"
+        private const val LEGACY_V2_FILE_NAME = "pool539-200k-fp16.tflite"
+        private const val OFFICIAL_PRESET_FILE_NAME = "unified-200kT-official-fp16.tflite"
 
         private val TEST_OFFICIAL_SPEC = PinnedReleaseModelSpec(
-            modelId = "pool539-200k-fp16",
-            contractId = CausalBand5ModelContract.CONTRACT_ID,
-            releaseTag = "v1.0.0",
-            assetFileName = "pool539-200k-fp16.tflite",
-            primaryUrl = "https://github.com/WluhWluh/causal-bs-tfc-tdf/releases/download/v1.0.0/pool539-200k-fp16.tflite",
-            expectedByteSize = 2_608_148L,
-            expectedSha256 = "8ee06e8d67d803c30f4068b4267abfc7517fee0b1ece410e10da95f8b247ecd2",
+            modelId = "bs-locorg-unified-200kT-custom-fp16",
+            contractId = BsLocoRgModelContract.CONTRACT_ID,
+            releaseTag = "v2.0.0",
+            assetFileName = "unified-200kT-p3-custom-fp16.tflite",
+            primaryUrl = "https://github.com/WluhWluh/bs-locorg/releases/download/v2.0.0/unified-200kT-p3-custom-fp16.tflite",
+            expectedByteSize = 2_649_928L,
+            expectedSha256 = "5e425ce25227182c5a51db4931dcaa87881146c2cb0bce77879b3881818f1a45",
         )
     }
 }

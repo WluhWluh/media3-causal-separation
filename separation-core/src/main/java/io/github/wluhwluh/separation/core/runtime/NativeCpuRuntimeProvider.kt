@@ -11,12 +11,12 @@ import java.io.File
  * single-thread session affinity.
  */
 class NativeCpuRuntimeProvider internal constructor(
-    private val nativeBridge: BsTfcTdfNativeBridge,
+    private val nativeBridge: BsLocoRgNativeBridge,
     private val availableProcessorsProvider: () -> Int,
 ) : SourceSeparationRuntimeProvider {
 
     constructor() : this(
-        nativeBridge = DefaultBsTfcTdfNativeBridge,
+        nativeBridge = DefaultBsLocoRgNativeBridge,
         availableProcessorsProvider = { Runtime.getRuntime().availableProcessors() },
     )
 

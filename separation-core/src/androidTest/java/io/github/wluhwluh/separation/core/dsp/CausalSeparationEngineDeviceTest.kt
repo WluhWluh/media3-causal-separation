@@ -7,7 +7,7 @@ import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.wluhwluh.separation.core.model.BlockProcessMetrics
-import io.github.wluhwluh.separation.core.model.CausalBand5ModelContract
+import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
 import io.github.wluhwluh.separation.core.model.HashMatchStatus
 import io.github.wluhwluh.separation.core.model.LocalModelState
 import io.github.wluhwluh.separation.core.model.PcmEncoding
@@ -107,17 +107,19 @@ class CausalSeparationEngineDeviceTest {
                     expectedThreads,
                     cpuSession.actualCpuThreads,
                 )
-                assertEquals(
-                    "Expected single fused XNNPACK execution plan node",
-                    1,
-                    cpuSession.executionPlanNodes(),
+                assertTrue(
+                    "Expected valid BS-LocoRG execution plan nodes >= 1, got ${cpuSession.executionPlanNodes()}",
+                    cpuSession.executionPlanNodes() >= 1,
                 )
+                assertEquals(NativeCpuInferenceSession.ENV_FLOAT_COUNT, cpuSession.envFloatCount())
+                assertEquals(BsLocoRgModelContract.CACHE_FLOAT_COUNT, cpuSession.cacheFloatCount())
                 Log.i(
                     TAG,
-                    "Opened single NativeCpuInferenceSession: abi=$abi threads=${cpuSession.actualCpuThreads} nodes=${cpuSession.executionPlanNodes()} model=${modelFile.name}",
+                    "Opened single NativeCpuInferenceSession: abi=$abi threads=${cpuSession.actualCpuThreads} nodes=${cpuSession.executionPlanNodes()} fp16=${cpuSession.isFp16InferenceActive()} model=${modelFile.name}",
                 )
 
                 val engine = CausalStreamingSeparationEngine(cpuSession)
+                assertTrue("Expected engine to use native SIMD block DSP", engine.isUsingNativeBlockDsp)
                 try {
                     // Pass 1: 2ch 44.1 kHz direct baseline (1P)
                     val pass1 = runFormatPass(
@@ -433,13 +435,13 @@ class CausalSeparationEngineDeviceTest {
         private const val TAG = "CausalSepDeviceTest"
 
         private val TEST_OFFICIAL_SPEC = PinnedReleaseModelSpec(
-            modelId = "pool539-200k-fp16",
-            contractId = CausalBand5ModelContract.CONTRACT_ID,
-            releaseTag = "v1.0.0",
-            assetFileName = "pool539-200k-fp16.tflite",
-            primaryUrl = "https://github.com/WluhWluh/causal-bs-tfc-tdf/releases/download/v1.0.0/pool539-200k-fp16.tflite",
-            expectedByteSize = 2_608_148L,
-            expectedSha256 = "8ee06e8d67d803c30f4068b4267abfc7517fee0b1ece410e10da95f8b247ecd2",
+            modelId = "bs-locorg-unified-200kT-custom-fp16",
+            contractId = BsLocoRgModelContract.CONTRACT_ID,
+            releaseTag = "v2.0.0",
+            assetFileName = "unified-200kT-p3-custom-fp16.tflite",
+            primaryUrl = "https://github.com/WluhWluh/bs-locorg/releases/download/v2.0.0/unified-200kT-p3-custom-fp16.tflite",
+            expectedByteSize = 2_649_928L,
+            expectedSha256 = "5e425ce25227182c5a51db4931dcaa87881146c2cb0bce77879b3881818f1a45",
         )
     }
 }

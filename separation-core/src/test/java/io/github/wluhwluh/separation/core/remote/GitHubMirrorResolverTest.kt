@@ -11,7 +11,7 @@ class GitHubMirrorResolverTest {
 
     @Test
     fun `github release url expands to direct plus four ordered mirrors`() {
-        val primary = "https://github.com/WluhWluh/causal-bs-tfc-tdf/releases/download/v1.0.0/pool539-200k-fp16.tflite"
+        val primary = "https://github.com/WluhWluh/bs-locorg/releases/download/v2.0.0/unified-200kT-p3-custom-fp16.tflite"
         val candidates = resolver.resolve(primary)
 
         assertEquals(5, candidates.size)
@@ -35,6 +35,6 @@ class GitHubMirrorResolverTest {
 
     @Test(expected = IllegalArgumentException::class)
     fun `cleartext http url is rejected`() {
-        resolver.resolve("http://github.com/WluhWluh/causal-bs-tfc-tdf/model.tflite")
+        resolver.resolve("http://github.com/WluhWluh/bs-locorg/model.tflite")
     }
 }

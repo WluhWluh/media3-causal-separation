@@ -1,18 +1,15 @@
 package io.github.wluhwluh.separation.core.dsp
 
-import io.github.wluhwluh.separation.core.model.CausalBand5ModelContract
+import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Precomputed Mixed Radix-4 + Radix-2 DIT FFT plan in double precision.
- *
- * Precomputing bit-reversal indices and flat per-stage twiddle tables eliminates per-butterfly
- * trigonometric recurrence drift, removes loop-carried phasor dependencies, and cuts memory passes
- * in half (11 -> 6 for 2048-pt, 8 -> 4 for 256-pt).
+ * Precomputed Mixed Radix-4 + optional trailing Radix-2 DIT FFT plan in FP32 precision
+ * (twiddles generated in FP64 then rounded to FP32, matching C++ `bs_locorg_dsp.cpp` to >135 dB).
  */
-internal class Radix4FftPlan(val n: Int) {
+internal class Radix4FftPlanF32(val n: Int) {
     init {
         require(n >= 4 && (n and (n - 1)) == 0) {
             "FFT length must be a power of two >= 4, got $n"
@@ -32,8 +29,8 @@ internal class Radix4FftPlan(val n: Int) {
         }
     }
 
-    private val fwdTw: DoubleArray
-    private val invTw: DoubleArray
+    private val fwdTw: FloatArray
+    private val invTw: FloatArray
     private val hasTrailingRadix2: Boolean
 
     init {
@@ -47,8 +44,8 @@ internal class Radix4FftPlan(val n: Int) {
         if (hasTrailingRadix2) {
             total += (q - 1) * 2
         }
-        fwdTw = DoubleArray(total)
-        invTw = DoubleArray(total)
+        fwdTw = FloatArray(total)
+        invTw = FloatArray(total)
 
         var off = 0
         q = 4
@@ -58,9 +55,9 @@ internal class Radix4FftPlan(val n: Int) {
                 val a1 = baseAngle * k
                 val a2 = a1 * 2.0
                 val a3 = a1 * 3.0
-                val c1 = cos(a1); val s1 = sin(a1)
-                val c2 = cos(a2); val s2 = sin(a2)
-                val c3 = cos(a3); val s3 = sin(a3)
+                val c1 = cos(a1).toFloat(); val s1 = sin(a1).toFloat()
+                val c2 = cos(a2).toFloat(); val s2 = sin(a2).toFloat()
+                val c3 = cos(a3).toFloat(); val s3 = sin(a3).toFloat()
                 fwdTw[off] = c1;     fwdTw[off + 1] = -s1
                 fwdTw[off + 2] = c2; fwdTw[off + 3] = -s2
                 fwdTw[off + 4] = c3; fwdTw[off + 5] = -s3
@@ -76,7 +73,7 @@ internal class Radix4FftPlan(val n: Int) {
             val baseAngle = 2.0 * Math.PI / n
             for (k in 1 until half) {
                 val a = baseAngle * k
-                val c = cos(a); val s = sin(a)
+                val c = cos(a).toFloat(); val s = sin(a).toFloat()
                 fwdTw[off] = c; fwdTw[off + 1] = -s
                 invTw[off] = c; invTw[off + 1] = s
                 off += 2
@@ -84,11 +81,7 @@ internal class Radix4FftPlan(val n: Int) {
         }
     }
 
-    /**
-     * Runs forward FFT stages starting from `q = 4`.
-     * Caller must have already loaded bit-reversed input and completed the multiplication-free Stage 1 (`len = 4`).
-     */
-    fun forwardAfterStage1(re: DoubleArray, im: DoubleArray) {
+    fun forwardAfterStage1(re: FloatArray, im: FloatArray) {
         val n = this.n
         val tw = this.fwdTw
         var stageOff = 0
@@ -99,7 +92,6 @@ internal class Radix4FftPlan(val n: Int) {
             val q3 = q + q2
             var start = 0
             while (start < n) {
-                // k = 0: all twiddles are 1 + 0i (zero multiplications).
                 val z1 = start + q
                 val z2 = start + q2
                 val z3 = start + q3
@@ -175,11 +167,7 @@ internal class Radix4FftPlan(val n: Int) {
         }
     }
 
-    /**
-     * Runs unscaled inverse FFT stages starting from `q = 4`.
-     * The `1 / n` factor is absorbed into the synthesis window to avoid an extra full-array pass.
-     */
-    fun inverseUnscaledAfterStage1(re: DoubleArray, im: DoubleArray) {
+    fun inverseUnscaledAfterStage1(re: FloatArray, im: FloatArray) {
         val n = this.n
         val tw = this.invTw
         var stageOff = 0
@@ -267,68 +255,74 @@ internal class Radix4FftPlan(val n: Int) {
 }
 
 /**
- * Shared immutable DSP lookup tables for contract `causal-bs-tfc-tdf-v7`.
- *
- * Keeping FFT plans, bit-reversed windows, and precomputed WOLA inverse-norm tables in one
- * read-only singleton prevents multiplying lookup-table memory across 1..24 multichannel slots.
+ * Shared immutable FP32 DSP lookup tables for contract `causal-bs-locorg-v1` (used by the
+ * pure-Kotlin JVM reference path in desktop unit tests).
  */
-internal object CausalBand5DspTables {
-    const val N_FFT = CausalBand5ModelContract.FFT_SIZE             // 2048
-    const val HOP = CausalBand5ModelContract.HOP_SIZE               // 512
-    const val WOLA_DELAY = CausalBand5ModelContract.WOLA_DELAY_SAMPLES // 1536
-    const val BINS = 1_024
-    const val SHORT_N_FFT = 256
-    const val SHORT_BINS = 128
+internal object BsLocoRgDspTables {
+    const val N_FFT = BsLocoRgModelContract.FFT_SIZE             // 2048
+    const val HOP = BsLocoRgModelContract.HOP_SIZE               // 512
+    const val WOLA_DELAY = BsLocoRgModelContract.WOLA_DELAY_SAMPLES // 1536
+    const val BINS = BsLocoRgModelContract.BINS                  // 1024
+    const val SHORT_N_FFT = BsLocoRgModelContract.SHORT_N_FFT    // 256
+    const val SHORT_BINS = BsLocoRgModelContract.SHORT_BINS      // 128
+    const val ENV_BANDS = BsLocoRgModelContract.ENV_BANDS        // 40
 
-    // `causal-bs-tfc-tdf-v7` five-band split definition.
-    val DEFAULT_BAND_BINS = intArrayOf(32, 224, 256, 256, 256)
-    val DEFAULT_BAND_POSITIONS = intArrayOf(16, 56, 32, 16, 8)
+    val longPlan = Radix4FftPlanF32(N_FFT)
+    val shortPlan = Radix4FftPlanF32(SHORT_N_FFT)
 
-    val longPlan = Radix4FftPlan(N_FFT)
-    val shortPlan = Radix4FftPlan(SHORT_N_FFT)
-
-    private val sqrtHannF32 = FloatArray(N_FFT) { i ->
-        sqrt(0.5 - 0.5 * cos(2.0 * Math.PI * i / N_FFT)).toFloat()
+    /** `sqrt(periodic Hann(2048))` analysis/synthesis window. */
+    val sqrtHannWindow = FloatArray(N_FFT) { i ->
+        val h = 0.5 - 0.5 * cos(2.0 * Math.PI * i / N_FFT)
+        sqrt(maxOf(0.0, h)).toFloat()
     }
-    private val shortHannF32 = FloatArray(SHORT_N_FFT) { i ->
+
+    /** `sqrt(periodic Hann(2048)) / 2048` absorbing IFFT normalization. */
+    val synthWindowScaled = FloatArray(N_FFT) { i ->
+        (sqrtHannWindow[i].toDouble() / N_FFT.toDouble()).toFloat()
+    }
+
+    val windowSq = FloatArray(N_FFT) { i ->
+        val w = sqrtHannWindow[i]
+        w * w
+    }
+
+    /** `periodic Hann(256)` short window for zero-lookahead transient envelope. */
+    val shortHannWindow = FloatArray(SHORT_N_FFT) { i ->
         (0.5 - 0.5 * cos(2.0 * Math.PI * i / SHORT_N_FFT)).toFloat()
     }
 
-    val longBitRevSrc2 = IntArray(N_FFT) { i -> longPlan.bitRev[i] shl 1 }
-    val longBitRevWin = DoubleArray(N_FFT) { i -> sqrtHannF32[longPlan.bitRev[i]].toDouble() }
-    val shortBitRevSrc2 = IntArray(SHORT_N_FFT) { i -> shortPlan.bitRev[i] shl 1 }
-    val shortBitRevWin = DoubleArray(SHORT_N_FFT) { i -> shortHannF32[shortPlan.bitRev[i]].toDouble() }
+    val longBitRevSrc2 = IntArray(N_FFT) { g -> longPlan.bitRev[g] shl 1 }
+    val longBitRevWin = FloatArray(N_FFT) { g -> sqrtHannWindow[longPlan.bitRev[g]] }
+    val shortBitRevSrc2 = IntArray(SHORT_N_FFT) { g -> shortPlan.bitRev[g] shl 1 }
+    val shortBitRevWin = FloatArray(SHORT_N_FFT) { g -> shortHannWindow[shortPlan.bitRev[g]] }
 
-    /** 9-bit reversal for branchless sequential Stage-1 inverse load: `bitRev9[m] = bitRev[4 * m]`. */
-    val bitRev9 = IntArray(N_FFT / 4) { m -> longPlan.bitRev[m shl 2] }
-
-    /** Synthesis window with `1 / N_FFT` pre-folded (eliminates separate IFFT scaling pass). */
-    val synthWindowScaled = DoubleArray(N_FFT) { i ->
-        sqrtHannF32[i].toDouble() / N_FFT
-    }
-
-    val invWarmupNorm = DoubleArray(WOLA_DELAY) { i ->
-        var sumSq = 0.0
-        var offset = i
-        while (offset >= 0) {
-            val w = sqrtHannF32[offset].toDouble()
-            sumSq += w * w
-            offset -= HOP
+    val bitRev9 = IntArray(512) { m ->
+        var v = m
+        var r = 0
+        for (b in 0 until 9) {
+            r = (r shl 1) or (v and 1)
+            v = v ushr 1
         }
-        1.0 / maxOf(sumSq, 1e-8)
+        r
     }
 
-    val invSteadyNorm = DoubleArray(HOP) { k ->
-        val w0 = sqrtHannF32[k].toDouble()
-        val w1 = sqrtHannF32[k + HOP].toDouble()
-        val w2 = sqrtHannF32[k + HOP * 2].toDouble()
-        val w3 = sqrtHannF32[k + HOP * 3].toDouble()
-        1.0 / (w0 * w0 + w1 * w1 + w2 * w2 + w3 * w3)
+    val invWarmupNorm = FloatArray(WOLA_DELAY) { i ->
+        var s = 0.0
+        var off = i
+        while (off >= 0) {
+            val w = sqrtHannWindow[off].toDouble()
+            s += w * w
+            off -= HOP
+        }
+        (1.0 / maxOf(s, 1e-8)).toFloat()
     }
 
-    /** Window-squared values retained only for whole-buffer regression checks in tests. */
-    val windowSq = DoubleArray(N_FFT) { i ->
-        val w = sqrtHannF32[i].toDouble()
-        w * w
+    val invSteadyNorm = FloatArray(HOP) { k ->
+        var s = 0.0
+        for (m in 0 until 4) {
+            val w = sqrtHannWindow[k + m * HOP].toDouble()
+            s += w * w
+        }
+        (1.0 / s).toFloat()
     }
 }

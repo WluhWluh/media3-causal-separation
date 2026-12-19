@@ -1,6 +1,6 @@
 package io.github.wluhwluh.separation.core.local
 
-import io.github.wluhwluh.separation.core.model.CausalBand5ModelContract
+import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
 import java.io.File
 import java.nio.file.Files
 import org.junit.After
@@ -18,7 +18,7 @@ class TfliteFlatBufferContractInspectorTest {
     }
 
     @Test
-    fun `model with expected io is compatible`() {
+    fun `model with expected bs-locorg io and custom ops is compatible`() {
         assertEquals(
             TfliteModelCheckResult.Compatible,
             inspect(modelBytes()),
@@ -59,7 +59,24 @@ class TfliteFlatBufferContractInspectorTest {
     }
 
     @Test
-    fun `wrong tensor shape does not match the contract`() {
+    fun `legacy v2 env shape 1x8x128x4 is strictly rejected`() {
+        assertContractMismatch(
+            modelBytes(
+                inputShapes = listOf(
+                    BsLocoRgModelContract.INPUT_PACKED_SHAPE,
+                    intArrayOf(1, 8, 128, 4), // legacy v2 env shape
+                    intArrayOf(1, 221_184),
+                ),
+                outputShapes = listOf(
+                    BsLocoRgModelContract.OUTPUT_VOCAL_SHAPE,
+                    intArrayOf(1, 221_184),
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun `wrong vocal output shape does not match the contract`() {
         assertContractMismatch(
             modelBytes(
                 outputShapes = listOf(
@@ -77,6 +94,38 @@ class TfliteFlatBufferContractInspectorTest {
         )
     }
 
+    @Test
+    fun `official preset model missing required custom ops is rejected`() {
+        // Valid BS-LocoRG shapes & whitelisted builtins, but exported with --runtime-preset official.
+        val officialBuiltinsOnly = listOf(
+            OpSpec.builtin(0), // ADD
+            OpSpec.builtin(3), // CONV_2D
+            OpSpec.builtin(9), // FULLY_CONNECTED
+            OpSpec.builtin(126), // BATCH_MATMUL
+        )
+        assertContractMismatch(modelBytes(opSpecs = officialBuiltinsOnly))
+
+        // Only one of the two required custom ops present.
+        val missingRope = officialBuiltinsOnly + OpSpec.custom(BsLocoRgModelContract.CUSTOM_OP_MINGRU_SCAN)
+        assertContractMismatch(modelBytes(opSpecs = missingRope))
+
+        val missingMinGru = officialBuiltinsOnly + OpSpec.custom(BsLocoRgModelContract.CUSTOM_OP_ROPE)
+        assertContractMismatch(modelBytes(opSpecs = missingMinGru))
+
+        // Empty operator_codes table.
+        assertContractMismatch(modelBytes(opSpecs = emptyList()))
+    }
+
+    @Test
+    fun `unknown custom op and unsupported builtin op are rejected`() {
+        val unknownCustom = defaultOpSpecs + OpSpec.custom("UnsupportedCustomOp")
+        assertContractMismatch(modelBytes(opSpecs = unknownCustom))
+
+        // Builtin code 16 (LSTM) is not compiled into trimmed libbs_locorg_cpu.so.
+        val unsupportedBuiltin = defaultOpSpecs + OpSpec.builtin(16)
+        assertContractMismatch(modelBytes(opSpecs = unsupportedBuiltin))
+    }
+
     /** Keeps malformed relative offsets outside the native CPU loading path. */
     @Test
     fun `out of bounds root table has invalid format`() {
@@ -90,19 +139,19 @@ class TfliteFlatBufferContractInspectorTest {
     }
 
     @Test
-    fun `dynamic cache sizes 262144 and 16384 are compatible`() {
-        for (cacheShape in listOf(intArrayOf(1, 262_144), intArrayOf(1, 16_384), intArrayOf(1, 4, 4_096))) {
+    fun `dynamic cache sizes 147840 and 16384 are compatible`() {
+        for (cacheShape in listOf(intArrayOf(1, 147_840), intArrayOf(1, 262_144), intArrayOf(1, 16_384), intArrayOf(1, 4, 4_096))) {
             assertEquals(
                 TfliteModelCheckResult.Compatible,
                 inspect(
                     modelBytes(
                         inputShapes = listOf(
-                            CausalBand5ModelContract.INPUT_PACKED_SHAPE,
-                            CausalBand5ModelContract.INPUT_ENV_SHAPE,
+                            BsLocoRgModelContract.INPUT_PACKED_SHAPE,
+                            BsLocoRgModelContract.INPUT_ENV_SHAPE,
                             cacheShape,
                         ),
                         outputShapes = listOf(
-                            CausalBand5ModelContract.OUTPUT_VOCAL_SHAPE,
+                            BsLocoRgModelContract.OUTPUT_VOCAL_SHAPE,
                             cacheShape,
                         ),
                     ),
@@ -116,13 +165,13 @@ class TfliteFlatBufferContractInspectorTest {
         assertContractMismatch(
             modelBytes(
                 inputShapes = listOf(
-                    CausalBand5ModelContract.INPUT_PACKED_SHAPE,
-                    CausalBand5ModelContract.INPUT_ENV_SHAPE,
-                    intArrayOf(1, 262_144),
+                    BsLocoRgModelContract.INPUT_PACKED_SHAPE,
+                    BsLocoRgModelContract.INPUT_ENV_SHAPE,
+                    intArrayOf(1, 147_840),
                 ),
                 outputShapes = listOf(
-                    CausalBand5ModelContract.OUTPUT_VOCAL_SHAPE,
-                    intArrayOf(1, 221_184),
+                    BsLocoRgModelContract.OUTPUT_VOCAL_SHAPE,
+                    intArrayOf(1, 131_072),
                 ),
             ),
         )
@@ -134,12 +183,12 @@ class TfliteFlatBufferContractInspectorTest {
             assertContractMismatch(
                 modelBytes(
                     inputShapes = listOf(
-                        CausalBand5ModelContract.INPUT_PACKED_SHAPE,
-                        CausalBand5ModelContract.INPUT_ENV_SHAPE,
+                        BsLocoRgModelContract.INPUT_PACKED_SHAPE,
+                        BsLocoRgModelContract.INPUT_ENV_SHAPE,
                         badShape,
                     ),
                     outputShapes = listOf(
-                        CausalBand5ModelContract.OUTPUT_VOCAL_SHAPE,
+                        BsLocoRgModelContract.OUTPUT_VOCAL_SHAPE,
                         badShape,
                     ),
                 ),
@@ -150,18 +199,18 @@ class TfliteFlatBufferContractInspectorTest {
     @Test
     fun `cache exceeding 16M floats or overflowing int32 does not match the contract`() {
         for (oversizeShape in listOf(
-            intArrayOf(1, CausalBand5ModelContract.MAX_CACHE_FLOAT_COUNT + 1),
+            intArrayOf(1, BsLocoRgModelContract.MAX_CACHE_FLOAT_COUNT + 1),
             intArrayOf(65_536, 65_536),
         )) {
             assertContractMismatch(
                 modelBytes(
                     inputShapes = listOf(
-                        CausalBand5ModelContract.INPUT_PACKED_SHAPE,
-                        CausalBand5ModelContract.INPUT_ENV_SHAPE,
+                        BsLocoRgModelContract.INPUT_PACKED_SHAPE,
+                        BsLocoRgModelContract.INPUT_ENV_SHAPE,
                         oversizeShape,
                     ),
                     outputShapes = listOf(
-                        CausalBand5ModelContract.OUTPUT_VOCAL_SHAPE,
+                        BsLocoRgModelContract.OUTPUT_VOCAL_SHAPE,
                         oversizeShape,
                     ),
                 ),
@@ -195,28 +244,52 @@ class TfliteFlatBufferContractInspectorTest {
         inputShapes: List<IntArray> = expectedInputShapes,
         outputShapes: List<IntArray> = expectedOutputShapes,
         tensorTypes: List<Int> = List(inputShapes.size + outputShapes.size) { 0 },
+        opSpecs: List<OpSpec> = defaultOpSpecs,
     ): ByteArray {
-        return FlatBufferFixtureBuilder(inputShapes, outputShapes, tensorTypes).build()
+        return FlatBufferFixtureBuilder(inputShapes, outputShapes, tensorTypes, opSpecs).build()
     }
 
     private val expectedInputShapes = listOf(
-        CausalBand5ModelContract.INPUT_PACKED_SHAPE,
-        CausalBand5ModelContract.INPUT_ENV_SHAPE,
-        CausalBand5ModelContract.INPUT_CACHE_SHAPE,
+        BsLocoRgModelContract.INPUT_PACKED_SHAPE,
+        BsLocoRgModelContract.INPUT_ENV_SHAPE,
+        BsLocoRgModelContract.INPUT_CACHE_SHAPE,
     )
 
     private val expectedOutputShapes = listOf(
-        CausalBand5ModelContract.OUTPUT_VOCAL_SHAPE,
-        CausalBand5ModelContract.OUTPUT_CACHE_SHAPE,
+        BsLocoRgModelContract.OUTPUT_VOCAL_SHAPE,
+        BsLocoRgModelContract.OUTPUT_CACHE_SHAPE,
     )
 
-    /** Builds only the TFLite tables required by the inspector tests. */
+    private val defaultOpSpecs = listOf(
+        OpSpec.builtin(0),   // ADD
+        OpSpec.builtin(3),   // CONV_2D
+        OpSpec.builtin(6),   // DEQUANTIZE
+        OpSpec.builtin(9),   // FULLY_CONNECTED
+        OpSpec.builtin(18),  // MUL
+        OpSpec.builtin(92),  // SQUARE
+        OpSpec.builtin(126), // BATCH_MATMUL
+        OpSpec.custom(BsLocoRgModelContract.CUSTOM_OP_MINGRU_SCAN),
+        OpSpec.custom(BsLocoRgModelContract.CUSTOM_OP_ROPE),
+    )
+
+    private data class OpSpec(
+        val builtinCode: Int,
+        val customName: String? = null,
+    ) {
+        companion object {
+            fun builtin(code: Int) = OpSpec(builtinCode = code, customName = null)
+            fun custom(name: String) = OpSpec(builtinCode = BsLocoRgModelContract.BUILTIN_OP_CUSTOM, customName = name)
+        }
+    }
+
+    /** Builds only the TFLite tables (`Model`, `OperatorCode`, `SubGraph`, `Tensor`) required by the inspector tests. */
     private class FlatBufferFixtureBuilder(
         private val inputShapes: List<IntArray>,
         private val outputShapes: List<IntArray>,
         private val tensorTypes: List<Int>,
+        private val opSpecs: List<OpSpec>,
     ) {
-        private val bytes = ByteArray(4096)
+        private val bytes = ByteArray(8192)
         private var position = 8
 
         fun build(): ByteArray {
@@ -225,10 +298,28 @@ class TfliteFlatBufferContractInspectorTest {
             bytes[6] = 'L'.code.toByte()
             bytes[7] = '3'.code.toByte()
 
-            val model = table(intArrayOf(0, 0, 4), objectSize = 8)
+            // Model: field 0 = version (absent), field 1 = operator_codes (@+4), field 2 = subgraphs (@+8).
+            val model = table(intArrayOf(0, 4, 8), objectSize = 12)
+            val opCodes = offsetVector(opSpecs.size)
             val subgraphs = offsetVector(1)
-            putOffset(model + 4, subgraphs.start)
+            putOffset(model + 4, opCodes.start)
+            putOffset(model + 8, subgraphs.start)
             putInt(0, model)
+
+            opSpecs.forEachIndexed { index, spec ->
+                val hasCustom = spec.customName != null
+                // OperatorCode: f0=deprecated_builtin_code (@+4), f1=custom_code (@+8), f2=version (absent), f3=builtin_code (@+12).
+                val opTable = table(
+                    fieldOffsets = intArrayOf(4, if (hasCustom) 8 else 0, 0, 12),
+                    objectSize = 16,
+                )
+                putOffset(opCodes.data + index * 4, opTable)
+                putByte(opTable + 4, if (spec.builtinCode <= 127) spec.builtinCode else 127)
+                putInt(opTable + 12, spec.builtinCode)
+                if (hasCustom) {
+                    putOffset(opTable + 8, writeString(spec.customName!!))
+                }
+            }
 
             val subgraph = table(intArrayOf(4, 8, 12), objectSize = 16)
             putOffset(subgraphs.data, subgraph)
@@ -249,6 +340,16 @@ class TfliteFlatBufferContractInspectorTest {
             }
 
             return bytes.copyOf(position)
+        }
+
+        private fun writeString(value: String): Int {
+            val utf8 = value.toByteArray(Charsets.UTF_8)
+            align(4)
+            val start = position
+            writeInt(utf8.size)
+            for (b in utf8) writeByte(b.toInt())
+            writeByte(0)
+            return start
         }
 
         private fun table(fieldOffsets: IntArray, objectSize: Int): Int {

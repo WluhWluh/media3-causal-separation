@@ -1,19 +1,31 @@
 package io.github.wluhwluh.separation.core.runtime
 
-import io.github.wluhwluh.separation.core.model.CausalBand5ModelContract
+import io.github.wluhwluh.separation.core.dsp.AudioFormatValidationResult
+import io.github.wluhwluh.separation.core.dsp.CausalStreamingSeparationEngine
+import io.github.wluhwluh.separation.core.dsp.PolyphaseSincResampler
+import io.github.wluhwluh.separation.core.dsp.StemOutputConsumer
+import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
+import io.github.wluhwluh.separation.core.model.PcmEncoding
+import io.github.wluhwluh.separation.core.model.SeparationAudioFormat
 import io.github.wluhwluh.separation.core.model.SessionCreationException
 import io.github.wluhwluh.separation.core.model.SessionCreationFailureReason
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.sin
 
 class NativeCpuInferenceSessionTest {
 
-    private val testDir = Files.createTempDirectory("bundled-cpu-session-test").toFile()
+    private val testDir = Files.createTempDirectory("bs-locorg-cpu-session-test").toFile()
 
     @After
     fun cleanup() {
@@ -23,9 +35,13 @@ class NativeCpuInferenceSessionTest {
     private class FakeNativeBridge(
         private val createError: Throwable? = null,
         private val returnNullHandle: Boolean = false,
-        private val executionNodes: Int = 1,
-    ) : BsTfcTdfNativeBridge {
-        private class SlotState(var acc: Float = 0f)
+        private val executionNodes: Int = 25,
+        private val fp16Active: Boolean = true,
+    ) : BsLocoRgNativeBridge {
+        private class SlotState(
+            var acc: Float = 0f,
+            val delayBuf: FloatArray = FloatArray(BsLocoRgModelContract.WOLA_DELAY_SAMPLES * 2),
+        )
 
         var createCalls = 0
         var lastModelPath: String? = null
@@ -33,9 +49,21 @@ class NativeCpuInferenceSessionTest {
         var lastCreateThread: Thread? = null
         val configureHistory = mutableListOf<Int>()
         val ensureCapacityHistory = mutableListOf<Int>()
+        var primeDirectCalls = 0
+        var processDirectCalls = 0
+        var processDirectNullAccompCalls = 0
+        var resamplerCreateCalls = 0
+        var resamplerDestroyCalls = 0
+        var resamplerProcessDirectCalls = 0
+        var resamplerDrainDirectCalls = 0
         var destroyCalls = 0
+
         private var nextHandle = 100L
+        private var nextResamplerHandle = 10_000L
         private val openHandles = mutableMapOf<Long, MutableList<SlotState>>()
+        private val openResamplers = mutableMapOf<Long, PolyphaseSincResampler>()
+
+        override fun isNativeFp16Supported(): Boolean = fp16Active
 
         override fun create(modelPath: String, numThreads: Int): Long {
             createCalls++
@@ -80,11 +108,25 @@ class NativeCpuInferenceSessionTest {
         override fun resetPairCache(handle: Long, pairIndex: Int) {
             val slots = requireNotNull(openHandles[handle]) { "Invalid handle $handle" }
             slots[pairIndex].acc = 0f
+            slots[pairIndex].delayBuf.fill(0f)
         }
 
         override fun resetCaches(handle: Long) {
             val slots = requireNotNull(openHandles[handle]) { "Invalid handle $handle" }
-            slots.forEach { it.acc = 0f }
+            slots.forEach {
+                it.acc = 0f
+                it.delayBuf.fill(0f)
+            }
+        }
+
+        override fun getEnvFloatCount(handle: Long): Int {
+            requireNotNull(openHandles[handle]) { "Invalid handle $handle" }
+            return NativeCpuInferenceSession.ENV_FLOAT_COUNT
+        }
+
+        override fun getCacheFloatCount(handle: Long): Int {
+            requireNotNull(openHandles[handle]) { "Invalid handle $handle" }
+            return BsLocoRgModelContract.CACHE_FLOAT_COUNT
         }
 
         override fun getExecutionPlanNodes(handle: Long): Int {
@@ -92,9 +134,203 @@ class NativeCpuInferenceSessionTest {
             return executionNodes
         }
 
+        override fun isFp16InferenceActive(handle: Long): Boolean {
+            requireNotNull(openHandles[handle]) { "Invalid handle $handle" }
+            return fp16Active
+        }
+
         override fun destroy(handle: Long) {
             destroyCalls++
             openHandles.remove(handle)
+        }
+
+        override fun primePairHistory44k(
+            handle: Long,
+            pairIndex: Int,
+            stereoIn: FloatArray,
+            inputOffsetFrames: Int,
+            frameCount: Int,
+        ) {
+            val slots = requireNotNull(openHandles[handle]) { "Invalid handle $handle" }
+            primeSlotDelay(slots[pairIndex], stereoIn, inputOffsetFrames * 2, frameCount)
+        }
+
+        override fun primePairHistory44kDirect(
+            handle: Long,
+            pairIndex: Int,
+            stereoIn: ByteBuffer,
+            inputOffsetFrames: Int,
+            frameCount: Int,
+        ) {
+            require(stereoIn.isDirect) { "stereoIn must be direct ByteBuffer" }
+            primeDirectCalls++
+            val slots = requireNotNull(openHandles[handle]) { "Invalid handle $handle" }
+            val arr = FloatArray(frameCount * 2)
+            val fb = stereoIn.order(ByteOrder.nativeOrder()).asFloatBuffer()
+            fb.position(inputOffsetFrames * 2)
+            fb.get(arr, 0, arr.size)
+            primeSlotDelay(slots[pairIndex], arr, 0, frameCount)
+        }
+
+        override fun processPairBlock44k(
+            handle: Long,
+            pairIndex: Int,
+            stereoIn: FloatArray,
+            vocalOut: FloatArray,
+            accompOut: FloatArray?,
+        ): Boolean {
+            val slots = requireNotNull(openHandles[handle]) { "Invalid handle $handle" }
+            processSlotDelayHalfVocal(slots[pairIndex], stereoIn, vocalOut, accompOut)
+            return false
+        }
+
+        override fun processPairBlock44kDirect(
+            handle: Long,
+            pairIndex: Int,
+            stereoIn: ByteBuffer,
+            vocalOut: ByteBuffer,
+            accompOut: ByteBuffer?,
+        ): Boolean {
+            require(stereoIn.isDirect && vocalOut.isDirect) { "buffers must be direct" }
+            processDirectCalls++
+            if (accompOut == null) processDirectNullAccompCalls++
+            val slots = requireNotNull(openHandles[handle]) { "Invalid handle $handle" }
+            val n = BsLocoRgModelContract.BLOCK_SAMPLES * 2
+            val inArr = FloatArray(n)
+            val vArr = FloatArray(n)
+            val aArr = if (accompOut != null) FloatArray(n) else null
+            stereoIn.order(ByteOrder.nativeOrder()).asFloatBuffer().get(inArr, 0, n)
+            processSlotDelayHalfVocal(slots[pairIndex], inArr, vArr, aArr)
+            vocalOut.order(ByteOrder.nativeOrder()).asFloatBuffer().put(vArr, 0, n)
+            if (accompOut != null && aArr != null) {
+                require(accompOut.isDirect) { "accompOut must be direct" }
+                accompOut.order(ByteOrder.nativeOrder()).asFloatBuffer().put(aArr, 0, n)
+            }
+            return false
+        }
+
+        override fun resamplerCreate(inSampleRateHz: Int, outSampleRateHz: Int, channelCount: Int): Long {
+            resamplerCreateCalls++
+            val h = nextResamplerHandle++
+            openResamplers[h] = PolyphaseSincResampler(inSampleRateHz, outSampleRateHz, channelCount)
+            return h
+        }
+
+        override fun resamplerReset(resamplerHandle: Long) {
+            requireNotNull(openResamplers[resamplerHandle]).reset()
+        }
+
+        override fun resamplerGetHalfTaps(resamplerHandle: Long): Int =
+            requireNotNull(openResamplers[resamplerHandle]).halfTaps
+
+        override fun resamplerMaxOutputFrames(resamplerHandle: Long, inputFrames: Int): Int =
+            requireNotNull(openResamplers[resamplerHandle]).maxOutputFrames(inputFrames)
+
+        override fun resamplerMaxDrainOutputFrames(resamplerHandle: Long): Int =
+            requireNotNull(openResamplers[resamplerHandle]).maxDrainOutputFrames()
+
+        override fun resamplerProcess(
+            resamplerHandle: Long,
+            input: FloatArray,
+            inputOffsetFrames: Int,
+            inputFrames: Int,
+            output: FloatArray,
+            outputOffsetFrames: Int,
+        ): Int = requireNotNull(openResamplers[resamplerHandle]).process(
+            input,
+            inputFrames,
+            output,
+            inputOffsetFrames,
+            outputOffsetFrames,
+        )
+
+        override fun resamplerProcessDirect(
+            resamplerHandle: Long,
+            input: ByteBuffer,
+            inputOffsetFrames: Int,
+            inputFrames: Int,
+            output: ByteBuffer,
+            outputOffsetFrames: Int,
+        ): Int {
+            require(input.isDirect && output.isDirect)
+            resamplerProcessDirectCalls++
+            val r = requireNotNull(openResamplers[resamplerHandle])
+            val ch = r.channelCount
+            val inArr = FloatArray(inputFrames * ch)
+            val inFb = input.order(ByteOrder.nativeOrder()).asFloatBuffer()
+            inFb.position(inputOffsetFrames * ch)
+            inFb.get(inArr, 0, inArr.size)
+            val outArr = FloatArray(r.maxOutputFrames(inputFrames) * ch)
+            val produced = r.process(inArr, inputFrames, outArr)
+            if (produced > 0) {
+                val outFb = output.order(ByteOrder.nativeOrder()).asFloatBuffer()
+                outFb.position(outputOffsetFrames * ch)
+                outFb.put(outArr, 0, produced * ch)
+            }
+            return produced
+        }
+
+        override fun resamplerDrain(
+            resamplerHandle: Long,
+            output: FloatArray,
+            outputOffsetFrames: Int,
+        ): Int = requireNotNull(openResamplers[resamplerHandle]).drain(output, outputOffsetFrames)
+
+        override fun resamplerDrainDirect(
+            resamplerHandle: Long,
+            output: ByteBuffer,
+            outputOffsetFrames: Int,
+        ): Int {
+            require(output.isDirect)
+            resamplerDrainDirectCalls++
+            val r = requireNotNull(openResamplers[resamplerHandle])
+            val ch = r.channelCount
+            val outArr = FloatArray(r.maxDrainOutputFrames() * ch)
+            val produced = r.drain(outArr)
+            if (produced > 0) {
+                val outFb = output.order(ByteOrder.nativeOrder()).asFloatBuffer()
+                outFb.position(outputOffsetFrames * ch)
+                outFb.put(outArr, 0, produced * ch)
+            }
+            return produced
+        }
+
+        override fun resamplerDestroy(resamplerHandle: Long) {
+            resamplerDestroyCalls++
+            openResamplers.remove(resamplerHandle)
+        }
+
+        private fun primeSlotDelay(slot: SlotState, src: FloatArray, srcOffsetFloats: Int, frameCount: Int) {
+            val delayFloats = slot.delayBuf.size
+            val countFloats = frameCount * 2
+            if (countFloats >= delayFloats) {
+                System.arraycopy(src, srcOffsetFloats + countFloats - delayFloats, slot.delayBuf, 0, delayFloats)
+            } else {
+                val keep = delayFloats - countFloats
+                System.arraycopy(slot.delayBuf, countFloats, slot.delayBuf, 0, keep)
+                System.arraycopy(src, srcOffsetFloats, slot.delayBuf, keep, countFloats)
+            }
+        }
+
+        private fun processSlotDelayHalfVocal(
+            slot: SlotState,
+            inBlock: FloatArray,
+            vocalOut: FloatArray,
+            accompOut: FloatArray?,
+        ) {
+            val delayFloats = slot.delayBuf.size
+            val blockFloats = inBlock.size
+            val delayed = FloatArray(blockFloats)
+            System.arraycopy(slot.delayBuf, 0, delayed, 0, delayFloats)
+            System.arraycopy(inBlock, 0, delayed, delayFloats, blockFloats - delayFloats)
+            System.arraycopy(inBlock, blockFloats - delayFloats, slot.delayBuf, 0, delayFloats)
+            for (i in 0 until blockFloats) {
+                val v = delayed[i] * 0.5f
+                vocalOut[i] = v
+                if (accompOut != null) {
+                    accompOut[i] = delayed[i] - v
+                }
+            }
         }
     }
 
@@ -112,7 +348,7 @@ class NativeCpuInferenceSessionTest {
 
     @Test
     fun `runtime provider applies default and explicit thread counts`() = runBlocking {
-        val modelFile = writeValidModel(cacheShape = intArrayOf(1, 262_144))
+        val modelFile = writeValidModel(cacheShape = intArrayOf(1, 147_840))
         val bridge = FakeNativeBridge()
         val provider = NativeCpuRuntimeProvider(
             nativeBridge = bridge,
@@ -133,7 +369,7 @@ class NativeCpuInferenceSessionTest {
     }
 
     @Test
-    fun `preflight rejects missing corrupt and mismatched models before calling native create`() {
+    fun `preflight rejects missing corrupt legacy v2 and official models before calling native create`() {
         val bridge = FakeNativeBridge()
 
         val missingError = assertThrowsSessionCreation {
@@ -147,21 +383,41 @@ class NativeCpuInferenceSessionTest {
         }
         assertEquals(SessionCreationFailureReason.INVALID_TFLITE_FORMAT, corruptError.reason)
 
-        val mismatchFile = writeModel(
+        // Legacy v2 model ([1, 8, 128, 4]) rejected before JNI create.
+        val legacyV2File = writeModel(
             inputShapes = listOf(
-                CausalBand5ModelContract.INPUT_PACKED_SHAPE,
-                CausalBand5ModelContract.INPUT_ENV_SHAPE,
+                BsLocoRgModelContract.INPUT_PACKED_SHAPE,
+                intArrayOf(1, 8, 128, 4),
                 intArrayOf(1, 221_184),
             ),
             outputShapes = listOf(
-                CausalBand5ModelContract.OUTPUT_VOCAL_SHAPE,
-                intArrayOf(1, 262_144),
+                BsLocoRgModelContract.OUTPUT_VOCAL_SHAPE,
+                intArrayOf(1, 221_184),
             ),
+            includeCustomOps = true,
         )
-        val mismatchError = assertThrowsSessionCreation {
-            NativeCpuInferenceSession.create(mismatchFile, 2, bridge)
+        val v2Error = assertThrowsSessionCreation {
+            NativeCpuInferenceSession.create(legacyV2File, 2, bridge)
         }
-        assertEquals(SessionCreationFailureReason.MODEL_CONTRACT_MISMATCH, mismatchError.reason)
+        assertEquals(SessionCreationFailureReason.MODEL_CONTRACT_MISMATCH, v2Error.reason)
+
+        // Official preset BS-LocoRG model (valid shapes, missing custom ops) rejected before JNI create.
+        val officialPresetFile = writeModel(
+            inputShapes = listOf(
+                BsLocoRgModelContract.INPUT_PACKED_SHAPE,
+                BsLocoRgModelContract.INPUT_ENV_SHAPE,
+                BsLocoRgModelContract.INPUT_CACHE_SHAPE,
+            ),
+            outputShapes = listOf(
+                BsLocoRgModelContract.OUTPUT_VOCAL_SHAPE,
+                BsLocoRgModelContract.OUTPUT_CACHE_SHAPE,
+            ),
+            includeCustomOps = false,
+        )
+        val officialError = assertThrowsSessionCreation {
+            NativeCpuInferenceSession.create(officialPresetFile, 2, bridge)
+        }
+        assertEquals(SessionCreationFailureReason.MODEL_CONTRACT_MISMATCH, officialError.reason)
         assertEquals("Native create must not be invoked after preflight failure", 0, bridge.createCalls)
     }
 
@@ -200,11 +456,14 @@ class NativeCpuInferenceSessionTest {
     @Test
     fun `elastic pair scaling preserves slot isolation idempotent reconfigure and safe close`() {
         val modelFile = writeValidModel()
-        val bridge = FakeNativeBridge(executionNodes = 1)
+        val bridge = FakeNativeBridge(executionNodes = 25, fp16Active = true)
         val session = NativeCpuInferenceSession.create(modelFile, numThreads = 4, nativeBridge = bridge)
 
         assertEquals(1, session.activePairCount)
-        assertEquals(1, session.executionPlanNodes())
+        assertEquals(25, session.executionPlanNodes())
+        assertTrue(session.isFp16InferenceActive())
+        assertEquals(1_280, session.envFloatCount())
+        assertEquals(147_840, session.cacheFloatCount())
 
         session.configurePairCount(6)
         assertEquals(6, session.activePairCount)
@@ -290,6 +549,93 @@ class NativeCpuInferenceSessionTest {
     }
 
     @Test
+    fun `engine delegates directly to native DirectByteBuffer block DSP and native resamplers including through SlicedInferenceSessionView`() {
+        val bridge = FakeNativeBridge()
+        val session = NativeCpuInferenceSession.create(writeValidModel(), numThreads = 2, nativeBridge = bridge)
+        val pool = SharedInferenceSessionPool(session)
+        val view = pool.leaseSlots(owner = "deck-1", pairCount = 1)!!
+        val engine = CausalStreamingSeparationEngine(view, closeSessionOnClose = false)
+
+        try {
+            assertTrue("Engine must activate native block DSP through SlicedInferenceSessionView", engine.isUsingNativeBlockDsp)
+
+            // 1. Direct 44.1 kHz stereo with primeHistory + full process + drainEos.
+            assertTrue(
+                engine.reconfigure(SeparationAudioFormat(44_100, 2, PcmEncoding.PCM_FLOAT))
+                    is AudioFormatValidationResult.Supported,
+            )
+            assertFalse(engine.isUsingNativeResamplers)
+
+            val histFrames = 1_536
+            val streamFrames = 6_000
+            val hist = FloatArray(histFrames * 2) { i -> (0.2 * sin(2.0 * PI * 440.0 * (i / 2) / 44_100.0)).toFloat() }
+            val stream = FloatArray(streamFrames * 2) { i -> (0.3 * sin(2.0 * PI * 660.0 * (i / 2) / 44_100.0)).toFloat() }
+
+            engine.primeHistory(hist, histFrames)
+            assertEquals(1, bridge.primeDirectCalls)
+
+            val vocalOut = ArrayList<FloatArray>()
+            val accompOut = ArrayList<FloatArray>()
+            val consumer = StemOutputConsumer { v, a, n ->
+                vocalOut.add(v.copyOf(n * 2))
+                accompOut.add(a.copyOf(n * 2))
+            }
+            assertTrue(engine.process(stream, streamFrames, onOutput = consumer))
+            assertTrue(engine.drainEos(onOutput = consumer))
+            assertEquals(streamFrames.toLong(), engine.totalOutputFrames)
+            assertTrue("Expected direct block DSP calls", bridge.processDirectCalls >= 2)
+            assertEquals("Direct 44.1 kHz must request native accomp output", 0, bridge.processDirectNullAccompCalls)
+
+            // Verify exact identity vocal + accomp == stream across all emitted frames.
+            var cursor = 0
+            for (chunkIdx in vocalOut.indices) {
+                val v = vocalOut[chunkIdx]
+                val a = accompOut[chunkIdx]
+                for (i in v.indices) {
+                    assertEquals(stream[cursor], v[i] + a[i], 1e-5f)
+                    cursor++
+                }
+            }
+            assertEquals(stream.size, cursor)
+
+            // 2. Resampled 48 kHz stereo activates native resamplers and passes null accompOutDirect.
+            assertTrue(
+                engine.reconfigure(SeparationAudioFormat(48_000, 2, PcmEncoding.PCM_FLOAT))
+                    is AudioFormatValidationResult.Supported,
+            )
+            assertTrue(engine.isUsingNativeResamplers)
+            assertEquals(2, bridge.resamplerCreateCalls)
+
+            val prevNullAccomp = bridge.processDirectNullAccompCalls
+            val stream48 = FloatArray(8_000 * 2) { i -> (0.25 * sin(2.0 * PI * 1_000.0 * (i / 2) / 48_000.0)).toFloat() }
+            var emitted48 = 0
+            assertTrue(engine.process(stream48, 8_000) { v, a, n ->
+                emitted48 += n
+                for (i in 0 until n * 2) {
+                    assertTrue(v[i].isFinite() && a[i].isFinite())
+                }
+            })
+            assertTrue(engine.drainEos { _, _, n -> emitted48 += n })
+            assertEquals(8_000, emitted48)
+            assertTrue("Resampled path must pass null accompOutDirect", bridge.processDirectNullAccompCalls > prevNullAccomp)
+            assertTrue("Expected native resamplerProcessDirect calls", bridge.resamplerProcessDirectCalls >= 2)
+            assertTrue("Expected native resamplerDrainDirect calls", bridge.resamplerDrainDirectCalls >= 2)
+
+            // Switching back to 44.1 kHz must cleanly destroy native resampler handles.
+            assertTrue(
+                engine.reconfigure(SeparationAudioFormat(44_100, 2, PcmEncoding.PCM_FLOAT))
+                    is AudioFormatValidationResult.Supported,
+            )
+            assertEquals(2, bridge.resamplerDestroyCalls)
+        } finally {
+            engine.close()
+            pool.close()
+        }
+        assertEquals(bridge.resamplerCreateCalls, bridge.resamplerDestroyCalls)
+        assertEquals(1, bridge.destroyCalls)
+    }
+
+    @Test
     fun `invalid pair counts indices and tensor lengths fail fast`() {
         val session = NativeCpuInferenceSession.create(writeValidModel(), 2, FakeNativeBridge())
         try {
@@ -360,32 +706,35 @@ class NativeCpuInferenceSessionTest {
         throw AssertionError("Expected SessionCreationException")
     }
 
-    private fun writeValidModel(cacheShape: IntArray = CausalBand5ModelContract.INPUT_CACHE_SHAPE): File =
+    private fun writeValidModel(cacheShape: IntArray = BsLocoRgModelContract.INPUT_CACHE_SHAPE): File =
         writeModel(
             inputShapes = listOf(
-                CausalBand5ModelContract.INPUT_PACKED_SHAPE,
-                CausalBand5ModelContract.INPUT_ENV_SHAPE,
+                BsLocoRgModelContract.INPUT_PACKED_SHAPE,
+                BsLocoRgModelContract.INPUT_ENV_SHAPE,
                 cacheShape,
             ),
             outputShapes = listOf(
-                CausalBand5ModelContract.OUTPUT_VOCAL_SHAPE,
+                BsLocoRgModelContract.OUTPUT_VOCAL_SHAPE,
                 cacheShape,
             ),
+            includeCustomOps = true,
         )
 
     private fun writeModel(
         inputShapes: List<IntArray>,
         outputShapes: List<IntArray>,
+        includeCustomOps: Boolean,
     ): File {
-        val bytes = MinimalTfliteBuilder(inputShapes, outputShapes).build()
+        val bytes = MinimalTfliteBuilder(inputShapes, outputShapes, includeCustomOps).build()
         return File(testDir, "model-${System.nanoTime()}.tflite").apply { writeBytes(bytes) }
     }
 
     private class MinimalTfliteBuilder(
         private val inputShapes: List<IntArray>,
         private val outputShapes: List<IntArray>,
+        private val includeCustomOps: Boolean,
     ) {
-        private val bytes = ByteArray(4096)
+        private val bytes = ByteArray(8192)
         private var position = 8
 
         fun build(): ByteArray {
@@ -394,10 +743,33 @@ class NativeCpuInferenceSessionTest {
             bytes[6] = 'L'.code.toByte()
             bytes[7] = '3'.code.toByte()
 
-            val model = table(intArrayOf(0, 0, 4), objectSize = 8)
+            val model = table(intArrayOf(0, 4, 8), objectSize = 12)
+            val opCount = if (includeCustomOps) 3 else 1
+            val opCodes = offsetVector(opCount)
             val subgraphs = offsetVector(1)
-            putOffset(model + 4, subgraphs.start)
+            putOffset(model + 4, opCodes.start)
+            putOffset(model + 8, subgraphs.start)
             putInt(0, model)
+
+            // Operator 0: ADD (builtin code 0)
+            val addOp = table(intArrayOf(4, 0, 0, 12), objectSize = 16)
+            putOffset(opCodes.data, addOp)
+            bytes[addOp + 4] = 0
+            putInt(addOp + 12, 0)
+
+            if (includeCustomOps) {
+                val customNames = listOf(
+                    BsLocoRgModelContract.CUSTOM_OP_MINGRU_SCAN,
+                    BsLocoRgModelContract.CUSTOM_OP_ROPE,
+                )
+                customNames.forEachIndexed { idx, name ->
+                    val customOp = table(intArrayOf(4, 8, 0, 12), objectSize = 16)
+                    putOffset(opCodes.data + (idx + 1) * 4, customOp)
+                    bytes[customOp + 4] = BsLocoRgModelContract.BUILTIN_OP_CUSTOM.toByte()
+                    putInt(customOp + 12, BsLocoRgModelContract.BUILTIN_OP_CUSTOM)
+                    putOffset(customOp + 8, writeString(name))
+                }
+            }
 
             val subgraph = table(intArrayOf(4, 8, 12), objectSize = 16)
             putOffset(subgraphs.data, subgraph)
@@ -418,6 +790,16 @@ class NativeCpuInferenceSessionTest {
             }
 
             return bytes.copyOf(position)
+        }
+
+        private fun writeString(value: String): Int {
+            val utf8 = value.toByteArray(Charsets.UTF_8)
+            align(4)
+            val start = position
+            writeInt(utf8.size)
+            for (b in utf8) writeByte(b.toInt())
+            writeByte(0)
+            return start
         }
 
         private fun table(fieldOffsets: IntArray, objectSize: Int): Int {

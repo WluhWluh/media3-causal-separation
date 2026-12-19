@@ -1,9 +1,14 @@
 package io.github.wluhwluh.separation.core.dsp
 
 import io.github.wluhwluh.separation.core.model.BlockProcessMetrics
-import io.github.wluhwluh.separation.core.model.CausalBand5ModelContract
+import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
 import io.github.wluhwluh.separation.core.model.SeparationAudioFormat
+import io.github.wluhwluh.separation.core.runtime.NativeBlockDspSession
 import io.github.wluhwluh.separation.core.runtime.SourceSeparationInferenceSession
+import io.github.wluhwluh.separation.core.runtime.StreamingResampler
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -27,104 +32,119 @@ fun interface BlockMetricsListener {
 }
 
 /**
- * Per-slot causal DSP state (`~96 KiB`) servicing one stereo pair or mono-duplicated slot at
- * `44.1 kHz`.
+ * Reusable native-order Direct [ByteBuffer] + cached [FloatBuffer] view for zero-allocation JNI
+ * data transfer (no per-block `asFloatBuffer()` or `duplicate()` calls).
+ */
+private class DirectFloatBufferSlot {
+    private var byteBuf: ByteBuffer? = null
+    private var floatBuf: FloatBuffer? = null
+    private var capacityFloats: Int = 0
+
+    fun ensureCapacity(requiredFloats: Int) {
+        if (requiredFloats <= capacityFloats && byteBuf != null) return
+        val buf = ByteBuffer.allocateDirect(requiredFloats * Float.SIZE_BYTES)
+            .order(ByteOrder.nativeOrder())
+        byteBuf = buf
+        floatBuf = buf.asFloatBuffer()
+        capacityFloats = requiredFloats
+    }
+
+    fun release() {
+        byteBuf = null
+        floatBuf = null
+        capacityFloats = 0
+    }
+
+    fun requireByteBuffer(): ByteBuffer =
+        checkNotNull(byteBuf) { "DirectFloatBufferSlot not allocated" }
+
+    fun putFrom(src: FloatArray, srcOffset: Int, floatCount: Int) {
+        if (floatCount <= 0) return
+        val fb = checkNotNull(floatBuf) { "DirectFloatBufferSlot not allocated" }
+        fb.position(0)
+        fb.put(src, srcOffset, floatCount)
+    }
+
+    fun getTo(srcOffsetFloats: Int, dst: FloatArray, dstOffset: Int, floatCount: Int) {
+        if (floatCount <= 0) return
+        val fb = checkNotNull(floatBuf) { "DirectFloatBufferSlot not allocated" }
+        fb.position(srcOffsetFloats)
+        fb.get(dst, dstOffset, floatCount)
+    }
+}
+
+/**
+ * Per-slot pure-Kotlin FP32 causal DSP state (`~90 KiB`, No-AGC) servicing one stereo pair or
+ * mono-duplicated slot at `44.1 kHz` on the JVM reference path.
+ *
+ * `inBuf` (`5,632 × 2` floats) serves simultaneously as the STFT analysis lookback buffer and the
+ * `1,536`-sample (`WOLA_DELAY_SAMPLES`) dry mix alignment delay line, matching C++
+ * `bs_locorg::PairDspState`.
  */
 internal class PairDspSlot {
-    private val agc = CausalAgcIirGated()
-    private val gainDelay = WolaGainDelayLine(WOLA_DELAY_SAMPLES)
-    private val mixDelay = StereoDelayLine(WOLA_DELAY_SAMPLES)
     private val synth = StreamingWolaSynthesiser(FRAMES_PER_BLOCK)
-
     private val inBuf = FloatArray((WOLA_DELAY_SAMPLES + BLOCK_SAMPLES) * 2)
-    private val inGains = FloatArray(BLOCK_SAMPLES)
-    private val outGains = FloatArray(BLOCK_SAMPLES)
 
     fun reset() {
-        agc.reset()
-        gainDelay.reset()
-        mixDelay.reset()
         synth.reset()
         inBuf.fill(0.0f)
     }
 
-    /** Current smoothed AGC gain in dB (internal diagnostic/test hook). */
-    internal fun currentAgcGainDb(): Double = agc.currentGainDb()
-
     /**
-     * Primes AGC, delay lines, and `inBuf[0..1535]` with real past dry audio (`count <= BLOCK_SAMPLES`)
-     * without emitting output or advancing WOLA.
+     * Primes `inBuf[0..1535]` with real past dry audio (`count <= BLOCK_SAMPLES`) without emitting
+     * output or advancing WOLA.
      */
     fun primeChunk(sanitizedStereoChunk: FloatArray, count: Int) {
         if (count <= 0) return
         require(count <= BLOCK_SAMPLES) { "primeChunk expects count <= $BLOCK_SAMPLES, got $count" }
 
-        agc.processBlock(sanitizedStereoChunk, count, inGains)
-        gainDelay.prime(inGains, count)
-        mixDelay.prime(sanitizedStereoChunk, count)
-
         val delayFloats = WOLA_DELAY_SAMPLES shl 1
         if (count >= WOLA_DELAY_SAMPLES) {
-            val srcStartFrame = count - WOLA_DELAY_SAMPLES
-            var dst = 0
-            var src = srcStartFrame shl 1
-            for (i in 0 until WOLA_DELAY_SAMPLES) {
-                val g = inGains[srcStartFrame + i]
-                inBuf[dst] = sanitizedStereoChunk[src] * g
-                inBuf[dst + 1] = sanitizedStereoChunk[src + 1] * g
-                dst += 2
-                src += 2
-            }
+            val srcStartFloats = (count - WOLA_DELAY_SAMPLES) shl 1
+            System.arraycopy(sanitizedStereoChunk, srcStartFloats, inBuf, 0, delayFloats)
         } else {
             val shiftFloats = count shl 1
             val keepFloats = delayFloats - shiftFloats
             System.arraycopy(inBuf, shiftFloats, inBuf, 0, keepFloats)
-            var dst = keepFloats
-            var src = 0
-            for (i in 0 until count) {
-                val g = inGains[i]
-                inBuf[dst] = sanitizedStereoChunk[src] * g
-                inBuf[dst + 1] = sanitizedStereoChunk[src + 1] * g
-                dst += 2
-                src += 2
-            }
+            System.arraycopy(sanitizedStereoChunk, 0, inBuf, keepFloats, shiftFloats)
         }
     }
 
     /**
-     * Runs one full `4096`-frame causal block for slot [pairIndex].
+     * Runs one full `4,096`-frame causal block for slot [pairIndex].
      *
-     * Writes `4096` finite stereo frames into [vocalOutStereo] and [delayedMixOutStereo].
-     * Returns `true` if a non-finite model output was intercepted and safely recovered.
+     * Writes `4,096` finite stereo frames into [vocalOutStereo] (and optionally [delayedMixOutStereo]
+     * when non-null). Returns `true` if Gate-1 or Gate-2 intercepted and recovered from a
+     * non-finite value.
      */
     fun processBlock(
         pairIndex: Int,
         sanitizedMixStereo: FloatArray,
-        frontEnd: CausalBand5FrontEnd,
+        frontEnd: BsLocoRgFrontEnd,
         session: SourceSeparationInferenceSession,
         packedScratch: FloatArray,
         alignedEnvScratch: FloatArray,
         vocalSpecScratch: FloatArray,
-        vocalRawScratch: FloatArray,
+        sTScratch: FloatArray,
         vocalOutStereo: FloatArray,
-        delayedMixOutStereo: FloatArray,
+        delayedMixOutStereo: FloatArray?,
     ): Boolean {
-        agc.processBlock(sanitizedMixStereo, BLOCK_SAMPLES, inGains)
-        gainDelay.pushAndPop(inGains, BLOCK_SAMPLES, outGains)
-        mixDelay.pushAndPop(sanitizedMixStereo, BLOCK_SAMPLES, delayedMixOutStereo)
+        val delayFloats = WOLA_DELAY_SAMPLES shl 1
+        val blockFloats = BLOCK_SAMPLES shl 1
+        System.arraycopy(sanitizedMixStereo, 0, inBuf, delayFloats, blockFloats)
 
-        var dst = WOLA_DELAY_SAMPLES shl 1
-        var src = 0
-        for (i in 0 until BLOCK_SAMPLES) {
-            val g = inGains[i]
-            inBuf[dst] = sanitizedMixStereo[src] * g
-            inBuf[dst + 1] = sanitizedMixStereo[src + 1] * g
-            dst += 2
-            src += 2
+        // `inBuf[0 .. blockFloats-1]` holds the exact 1,536-sample delayed dry mix for this block.
+        if (delayedMixOutStereo != null) {
+            System.arraycopy(inBuf, 0, delayedMixOutStereo, 0, blockFloats)
         }
 
-        frontEnd.analyzeBlock(inBuf, packedScratch, alignedEnvScratch)
-        System.arraycopy(inBuf, BLOCK_SAMPLES shl 1, inBuf, 0, WOLA_DELAY_SAMPLES shl 1)
+        frontEnd.analyzeBlockNormalized(
+            inBuf = inBuf,
+            packedNormOut = packedScratch,
+            alignedEnvOut = alignedEnvScratch,
+            sTOut = sTScratch,
+        )
+        System.arraycopy(inBuf, blockFloats, inBuf, 0, delayFloats)
 
         session.runPair(pairIndex, packedScratch, alignedEnvScratch, vocalSpecScratch)
 
@@ -137,66 +157,43 @@ internal class PairDspSlot {
             }
         }
         if (!specFinite) {
-            synth.addBlockAndPop(ZERO_VOCAL_SPEC, vocalRawScratch)
+            synth.advanceZeroBlock()
             session.resetPairCache(pairIndex)
-            vocalOutStereo.fill(0.0f, 0, BLOCK_SAMPLES shl 1)
+            vocalOutStereo.fill(0.0f, 0, blockFloats)
             return true
         }
 
-        synth.addBlockAndPop(vocalSpecScratch, vocalRawScratch)
+        synth.addBlockAndPop(vocalSpecScratch, vocalOutStereo, sTScratch)
 
-        // Gate 2: undo delayed AGC gain and guard against overflow to Infinity / NaN.
-        var rawFinite = true
+        // Gate 2: validate synthesized stereo PCM for finite output.
         var outFinite = true
-        var idx = 0
-        for (i in 0 until BLOCK_SAMPLES) {
-            val rawL = vocalRawScratch[idx]
-            val rawR = vocalRawScratch[idx + 1]
-            if (!rawL.isFinite() || !rawR.isFinite()) {
-                rawFinite = false
+        for (i in 0 until blockFloats) {
+            if (!vocalOutStereo[i].isFinite()) {
                 outFinite = false
                 break
             }
-            val g = outGains[i]
-            val invG = 1.0f / if (g > MIN_AGC_GAIN_FLOOR) g else MIN_AGC_GAIN_FLOOR
-            val vL = rawL * invG
-            val vR = rawR * invG
-            if (!vL.isFinite() || !vR.isFinite()) {
-                outFinite = false
-                break
-            }
-            vocalOutStereo[idx] = vL
-            vocalOutStereo[idx + 1] = vR
-            idx += 2
         }
-
         if (!outFinite) {
-            if (!rawFinite) {
-                // Only reset WOLA accumulator if non-finite actually entered `vocalRaw`.
-                synth.reset()
-            }
+            synth.reset()
             session.resetPairCache(pairIndex)
-            vocalOutStereo.fill(0.0f, 0, BLOCK_SAMPLES shl 1)
+            vocalOutStereo.fill(0.0f, 0, blockFloats)
             return true
         }
         return false
     }
 
     private companion object {
-        const val FRAMES_PER_BLOCK = CausalBand5ModelContract.FRAMES_PER_BLOCK
-        const val BLOCK_SAMPLES = CausalBand5ModelContract.BLOCK_SAMPLES
-        const val WOLA_DELAY_SAMPLES = CausalBand5ModelContract.WOLA_DELAY_SAMPLES
-        const val VOCAL_SPEC_FLOATS = FRAMES_PER_BLOCK * CausalBand5FrontEnd.BINS * 4
-        const val MIN_AGC_GAIN_FLOOR = 1e-6f
-
-        val ZERO_VOCAL_SPEC = FloatArray(VOCAL_SPEC_FLOATS)
+        const val FRAMES_PER_BLOCK = BsLocoRgModelContract.FRAMES_PER_BLOCK
+        const val BLOCK_SAMPLES = BsLocoRgModelContract.BLOCK_SAMPLES
+        const val WOLA_DELAY_SAMPLES = BsLocoRgModelContract.WOLA_DELAY_SAMPLES
+        const val VOCAL_SPEC_FLOATS = FRAMES_PER_BLOCK * BsLocoRgModelContract.BINS * 4
     }
 }
 
 /**
  * Primitive circular FIFO queue of interleaved multi-channel float frames (zero boxing, zero
- * steady-state allocation), used by the vocal-only resampled residual path to retain exact source-rate dry frames (`dry_src[k]`)
- * until aligned `vocal_src[k]` emerges from the upsampler.
+ * steady-state allocation), used by the vocal-only resampled residual path to retain exact
+ * source-rate dry frames (`dry_src[k]`) until aligned `vocal_src[k]` emerges from the upsampler.
  */
 internal class InterleavedFrameQueue(
     val channelCount: Int,
@@ -395,15 +392,25 @@ internal class InterleavedFrameQueue(
 }
 
 /**
- * Pure-Kotlin end-to-end causal streaming source-separation engine supporting `1..24` channels and
- * `16..192 kHz` linear PCM with zero Android, Media3, or native runtime dependencies.
+ * End-to-end causal streaming source-separation engine for `causal-bs-locorg-v1`, supporting
+ * `1..24` channels and `16..192 kHz` linear PCM.
+ *
+ * Execution backends:
+ *  - **Android native SIMD fast path**: when [session] implements [NativeBlockDspSession] with
+ *    `supportsNativeBlockDsp == true` (both `NativeCpuInferenceSession` and
+ *    `SlicedInferenceSessionView`), 44.1 kHz STFT/unit-RMS/`lr_rel`/BS40/IFFT/WOLA and rational
+ *    polyphase resampling execute directly inside C++ NEON/SSE2 (`libbs_locorg_cpu.so`) over
+ *    pre-allocated Direct [ByteBuffer]s with zero per-block heap allocation.
+ *  - **Pure-Kotlin FP32 JVM reference path**: when [session] is a pure-JVM fake/reference session
+ *    (desktop unit tests), the identical No-AGC DSP executes in Kotlin FP32 via [BsLocoRgFrontEnd],
+ *    [StreamingWolaSynthesiser], and [PolyphaseSincResampler].
  *
  * Threading contract:
  *  - All mutating methods ([reconfigure], [reset], [primeHistory], [process], [drainEos], [close])
  *    must be confined to a single dedicated worker thread.
  *  - [cancelPending] and [currentGeneration] are lock-free and safe to call from any thread
- *    (typically the playback audio thread on seek / track switch / disable) to abort remaining slots
- *    of a multi-pair block in flight.
+ *    (typically the playback audio thread on seek / track switch / disable) to abort remaining
+ *    slots of a multi-pair block in flight.
  */
 class CausalStreamingSeparationEngine(
     private val session: SourceSeparationInferenceSession,
@@ -411,18 +418,47 @@ class CausalStreamingSeparationEngine(
     private val nanoTimeProvider: () -> Long = System::nanoTime,
 ) : AutoCloseable {
 
-    private val frontEnd = CausalBand5FrontEnd()
-    private val slotPool = ArrayList<PairDspSlot>(1)
+    private val nativeDsp: NativeBlockDspSession? =
+        (session as? NativeBlockDspSession)?.takeIf { it.supportsNativeBlockDsp }
+
+    internal val isUsingNativeBlockDsp: Boolean
+        get() = nativeDsp != null
+
+    internal val isUsingNativeResamplers: Boolean
+        get() = downResampler?.supportsDirectBuffers == true && upResampler?.supportsDirectBuffers == true
+
+    // Pure-Kotlin JVM reference DSP state (not allocated on Android native SIMD path).
+    private val frontEnd: BsLocoRgFrontEnd? = if (nativeDsp == null) BsLocoRgFrontEnd() else null
+    private val slotPool = ArrayList<PairDspSlot>(if (nativeDsp == null) 1 else 0)
+    private val packedScratch: FloatArray? = if (nativeDsp == null) FloatArray(PACKED_FLOATS) else null
+    private val alignedEnvScratch: FloatArray? = if (nativeDsp == null) FloatArray(ALIGNED_ENV_FLOATS) else null
+    private val vocalSpecScratch: FloatArray? = if (nativeDsp == null) FloatArray(VOCAL_SPEC_FLOATS) else null
+    private val sTScratch: FloatArray? = if (nativeDsp == null) FloatArray(FRAMES_PER_BLOCK) else null
+    private val pairDelayedMixScratch: FloatArray? = if (nativeDsp == null) FloatArray(BLOCK_SAMPLES * 2) else null
+
+    // Native SIMD Direct ByteBuffer slots (allocated once per engine when nativeDsp != null).
+    private val pairMixDirect = DirectFloatBufferSlot()
+    private val pairVocalDirect = DirectFloatBufferSlot()
+    private val pairAccompDirect = DirectFloatBufferSlot()
+    private val downInDirect = DirectFloatBufferSlot()
+    private val downOutDirect = DirectFloatBufferSlot()
+    private val vocal44kDirect = DirectFloatBufferSlot()
+    private val vocalSrcDirect = DirectFloatBufferSlot()
+
+    init {
+        if (nativeDsp != null) {
+            pairMixDirect.ensureCapacity(BLOCK_SAMPLES * 2)
+            pairVocalDirect.ensureCapacity(BLOCK_SAMPLES * 2)
+            pairAccompDirect.ensureCapacity(BLOCK_SAMPLES * 2)
+        }
+    }
+
     private val generation = AtomicLong(0L)
 
-    // Reusable per-block model I/O scratch buffers (shared across serial pairs, zero hot-path alloc).
-    private val packedScratch = FloatArray(PACKED_FLOATS)
-    private val alignedEnvScratch = FloatArray(ALIGNED_ENV_FLOATS)
-    private val vocalSpecScratch = FloatArray(VOCAL_SPEC_FLOATS)
-    private val vocalRawScratch = FloatArray(BLOCK_SAMPLES * 2)
+    // Reusable per-block stereo & bypass scratch arrays (zero hot-path alloc).
     private val pairMixScratch = FloatArray(BLOCK_SAMPLES * 2)
     private val pairVocalScratch = FloatArray(BLOCK_SAMPLES * 2)
-    private val pairDelayedMixScratch = FloatArray(BLOCK_SAMPLES * 2)
+    private val pairAccompScratch = FloatArray(BLOCK_SAMPLES * 2)
     private val bypassInScratch = FloatArray(BLOCK_SAMPLES)
     private val bypassOutScratch = FloatArray(BLOCK_SAMPLES)
 
@@ -437,8 +473,8 @@ class CausalStreamingSeparationEngine(
     private var bypassDelayLines: Array<MonoDelayLine> = emptyArray()
 
     // Non-44.1 kHz vocal-only resamplers & source-rate dry FIFO.
-    private var downResampler: PolyphaseSincResampler? = null
-    private var upResampler: PolyphaseSincResampler? = null
+    private var downResampler: StreamingResampler? = null
+    private var upResampler: StreamingResampler? = null
     private var drySrcQueue: InterleavedFrameQueue? = null
 
     // Stream-width scratch buffers allocated/resized only on format change.
@@ -492,6 +528,7 @@ class CausalStreamingSeparationEngine(
         check(!closed) { "CausalStreamingSeparationEngine is already closed" }
         val validation = AudioFormatGate.validate(format)
         if (validation is AudioFormatValidationResult.Unsupported) {
+            closeResamplers()
             activeFormat = null
             activePlan = null
             dirtyAfterCancel = false
@@ -508,18 +545,21 @@ class CausalStreamingSeparationEngine(
         val direct44k = (format.sampleRateHz == MODEL_SAMPLE_RATE_HZ)
 
         // Resize underlying multi-slot ping-pong caches without recreating the native session, then clear.
+        // On the native path, session.resetCaches() also clears every slot's C++ PairDspState.
         session.configurePairCount(pairCount)
         session.resetCaches()
 
-        // Reuse existing PairDspSlot instances; shrink excess slots when dropping from high channel counts.
-        while (slotPool.size < pairCount) {
-            slotPool.add(PairDspSlot())
-        }
-        while (slotPool.size > pairCount) {
-            slotPool.removeAt(slotPool.lastIndex)
-        }
-        for (p in 0 until pairCount) {
-            slotPool[p].reset()
+        if (nativeDsp == null) {
+            // Reuse existing JVM PairDspSlot instances; shrink excess slots when dropping channel count.
+            while (slotPool.size < pairCount) {
+                slotPool.add(PairDspSlot())
+            }
+            while (slotPool.size > pairCount) {
+                slotPool.removeAt(slotPool.lastIndex)
+            }
+            for (p in 0 until pairCount) {
+                slotPool[p].reset()
+            }
         }
 
         // Build compact index mapping for separated (non-bypass) physical channels in pair order.
@@ -538,9 +578,7 @@ class CausalStreamingSeparationEngine(
         pairCompactOffset = newPairCompact
 
         if (direct44k) {
-            // Release resampling resources when running on the native 44.1 kHz fast path.
-            downResampler = null
-            upResampler = null
+            closeResamplers()
             drySrcQueue = null
             downInScratch = EMPTY_FLOAT_ARRAY
             downOutScratch = EMPTY_FLOAT_ARRAY
@@ -559,11 +597,11 @@ class CausalStreamingSeparationEngine(
         } else {
             bypassDelayLines = emptyArray()
 
-            // Reuse precomputed 257-phase Kaiser sinc tables if rate and separated channel count match.
+            // Reuse existing resamplers if sample rate and separated channel count match.
             val prevDown = downResampler
             val prevUp = upResampler
-            val down: PolyphaseSincResampler
-            val up: PolyphaseSincResampler
+            val down: StreamingResampler
+            val up: StreamingResampler
             if (prevDown != null && prevUp != null &&
                 prevDown.inSampleRateHz == format.sampleRateHz &&
                 prevDown.channelCount == sepCh &&
@@ -575,16 +613,22 @@ class CausalStreamingSeparationEngine(
                 down = prevDown
                 up = prevUp
             } else {
-                down = PolyphaseSincResampler(
+                closeResamplers()
+                down = createResampler(
                     inSampleRateHz = format.sampleRateHz,
                     outSampleRateHz = MODEL_SAMPLE_RATE_HZ,
                     channelCount = sepCh,
                 )
-                up = PolyphaseSincResampler(
-                    inSampleRateHz = MODEL_SAMPLE_RATE_HZ,
-                    outSampleRateHz = format.sampleRateHz,
-                    channelCount = sepCh,
-                )
+                up = try {
+                    createResampler(
+                        inSampleRateHz = MODEL_SAMPLE_RATE_HZ,
+                        outSampleRateHz = format.sampleRateHz,
+                        channelCount = sepCh,
+                    )
+                } catch (error: Throwable) {
+                    runCatching { down.close() }
+                    throw error
+                }
             }
             downResampler = down
             upResampler = up
@@ -616,6 +660,21 @@ class CausalStreamingSeparationEngine(
             vocal44kScratch = ensureArraySize(vocal44kScratch, BLOCK_SAMPLES * sepCh)
             vocalSrcScratch = ensureArraySize(vocalSrcScratch, maxUpOutFrames * sepCh)
 
+            if (down.supportsDirectBuffers) {
+                downInDirect.ensureCapacity(RESAMPLED_CHUNK_FRAMES * sepCh)
+                downOutDirect.ensureCapacity(maxDownOutFrames * sepCh)
+            } else {
+                downInDirect.release()
+                downOutDirect.release()
+            }
+            if (up.supportsDirectBuffers) {
+                vocal44kDirect.ensureCapacity(BLOCK_SAMPLES * sepCh)
+                vocalSrcDirect.ensureCapacity(maxUpOutFrames * sepCh)
+            } else {
+                vocal44kDirect.release()
+                vocalSrcDirect.release()
+            }
+
             val maxOutFrames = maxOf(BLOCK_SAMPLES, maxUpOutFrames)
             outVocalScratch = ensureArraySize(outVocalScratch, maxOutFrames * ch)
             outAccompScratch = ensureArraySize(outAccompScratch, maxOutFrames * ch)
@@ -636,8 +695,10 @@ class CausalStreamingSeparationEngine(
         check(!closed) { "CausalStreamingSeparationEngine is already closed" }
         val plan = activePlan ?: return
         session.resetCaches()
-        for (p in 0 until plan.pairCount) {
-            slotPool[p].reset()
+        if (nativeDsp == null) {
+            for (p in 0 until plan.pairCount) {
+                slotPool[p].reset()
+            }
         }
         for (line in bypassDelayLines) {
             line.reset()
@@ -649,8 +710,8 @@ class CausalStreamingSeparationEngine(
     }
 
     /**
-     * Primes the causal history (`inBuf[0..1535]`, AGC, and delay lines) with up to `~35 ms` of
-     * real past dry audio right after [reconfigure] or [reset], before feeding stream frames via
+     * Primes the causal history (`inBuf[0..1535]` and LFE delay lines) with up to `~35 ms` of real
+     * past dry audio right after [reconfigure] or [reset], before feeding stream frames via
      * [process].
      *
      * Does NOT emit output frames, does NOT advance [totalInputFrames]/[totalOutputFrames], and
@@ -677,6 +738,7 @@ class CausalStreamingSeparationEngine(
         }
         if (frameCount == 0) return
 
+        val native = nativeDsp
         if (isDirect44k) {
             var consumed = 0
             while (consumed < frameCount) {
@@ -691,7 +753,12 @@ class CausalStreamingSeparationEngine(
                         spec = plan.pairs[p],
                         dstStereo = pairMixScratch,
                     )
-                    slotPool[p].primeChunk(pairMixScratch, chunk)
+                    if (native != null) {
+                        pairMixDirect.putFrom(pairMixScratch, 0, chunk shl 1)
+                        native.primePairHistory44kDirect(p, pairMixDirect.requireByteBuffer(), 0, chunk)
+                    } else {
+                        slotPool[p].primeChunk(pairMixScratch, chunk)
+                    }
                 }
                 for (b in bypassDelayLines.indices) {
                     val phys = plan.bypassChannels[b]
@@ -716,13 +783,13 @@ class CausalStreamingSeparationEngine(
                     channelCount = ch,
                     dstCompact = downInScratch,
                 )
-                val produced = down.process(downInScratch, chunk, downOutScratch)
+                val produced = resampleDown(down, chunk, sepCh)
                 if (produced > 0) {
                     primeSlotsFromCompact44k(plan, downOutScratch, produced, sepCh)
                 }
                 consumed += chunk
             }
-            val tail = down.drain(downOutScratch)
+            val tail = drainDown(down, sepCh)
             if (tail > 0) {
                 primeSlotsFromCompact44k(plan, downOutScratch, tail, sepCh)
             }
@@ -786,7 +853,7 @@ class CausalStreamingSeparationEngine(
     }
 
     /**
-     * Drains all remaining samples at end-of-stream by appending `>= 1536` trailing zeros through
+     * Drains all remaining samples at end-of-stream by appending `>= 1,536` trailing zeros through
      * the normal full-overlap WOLA path (never dividing by decaying window-square norms), ensuring
      * zero end-of-track pop and exact frame conservation `totalOutputFrames == totalInputFrames`.
      *
@@ -836,7 +903,7 @@ class CausalStreamingSeparationEngine(
             val sepCh = sepPhysChannels.size
 
             // Step 1: Flush remaining causal window of downResampler -> exact M = ceil(N * 44100 / srcRate).
-            val drained44k = down.drain(downOutScratch)
+            val drained44k = drainDown(down, sepCh)
             if (drained44k > 0) {
                 val ok = feedResampledCompact44k(
                     plan = plan,
@@ -876,7 +943,7 @@ class CausalStreamingSeparationEngine(
             }
 
             // Step 3: Drain vocal-only upsampler and crop to exact remaining source frames (N - totalOutputFrames).
-            val drainedSrc = up.drain(vocalSrcScratch)
+            val drainedSrc = drainUp(up, sepCh)
             val remainingSrc = (totalInputFrames - totalOutputFrames).toInt()
             val emitSrc = minOf(drainedSrc, remainingSrc)
             if (emitSrc > 0) {
@@ -912,8 +979,8 @@ class CausalStreamingSeparationEngine(
     }
 
     /**
-     * Cancels pending work and releases owned resources (and the underlying [session] when
-     * [closeSessionOnClose] is true). Safe to invoke multiple times.
+     * Cancels pending work and releases owned resources (native resamplers, Direct buffers, and
+     * the underlying [session] when [closeSessionOnClose] is true). Safe to invoke multiple times.
      */
     override fun close() {
         if (closed) return
@@ -923,8 +990,10 @@ class CausalStreamingSeparationEngine(
         activePlan = null
         slotPool.clear()
         bypassDelayLines = emptyArray()
-        downResampler = null
-        upResampler = null
+        closeResamplers()
+        pairMixDirect.release()
+        pairVocalDirect.release()
+        pairAccompDirect.release()
         drySrcQueue = null
         if (closeSessionOnClose) {
             session.close()
@@ -933,7 +1002,95 @@ class CausalStreamingSeparationEngine(
 
     // ---- Internal processing helpers ----
 
-    internal fun pairSlotForTest(pairIndex: Int): PairDspSlot = slotPool[pairIndex]
+    private fun createResampler(
+        inSampleRateHz: Int,
+        outSampleRateHz: Int,
+        channelCount: Int,
+    ): StreamingResampler {
+        val native = nativeDsp
+        if (native != null) {
+            val nativeResampler = native.createNativeResampler(inSampleRateHz, outSampleRateHz, channelCount)
+            if (nativeResampler != null) {
+                return nativeResampler
+            }
+        }
+        return PolyphaseSincResampler(
+            inSampleRateHz = inSampleRateHz,
+            outSampleRateHz = outSampleRateHz,
+            channelCount = channelCount,
+        )
+    }
+
+    private fun closeResamplers() {
+        val down = downResampler
+        val up = upResampler
+        downResampler = null
+        upResampler = null
+        if (down != null) {
+            runCatching { down.close() }
+        }
+        if (up != null) {
+            runCatching { up.close() }
+        }
+        downInDirect.release()
+        downOutDirect.release()
+        vocal44kDirect.release()
+        vocalSrcDirect.release()
+    }
+
+    private fun resampleDown(down: StreamingResampler, inputFrames: Int, sepCh: Int): Int {
+        if (!down.supportsDirectBuffers) {
+            return down.process(downInScratch, inputFrames, downOutScratch)
+        }
+        downInDirect.putFrom(downInScratch, 0, inputFrames * sepCh)
+        val produced = down.processDirect(
+            input = downInDirect.requireByteBuffer(),
+            inputFrames = inputFrames,
+            output = downOutDirect.requireByteBuffer(),
+        )
+        if (produced > 0) {
+            downOutDirect.getTo(0, downOutScratch, 0, produced * sepCh)
+        }
+        return produced
+    }
+
+    private fun drainDown(down: StreamingResampler, sepCh: Int): Int {
+        if (!down.supportsDirectBuffers) {
+            return down.drain(downOutScratch)
+        }
+        val produced = down.drainDirect(downOutDirect.requireByteBuffer())
+        if (produced > 0) {
+            downOutDirect.getTo(0, downOutScratch, 0, produced * sepCh)
+        }
+        return produced
+    }
+
+    private fun resampleUp(up: StreamingResampler, inputFrames: Int, sepCh: Int): Int {
+        if (!up.supportsDirectBuffers) {
+            return up.process(vocal44kScratch, inputFrames, vocalSrcScratch)
+        }
+        vocal44kDirect.putFrom(vocal44kScratch, 0, inputFrames * sepCh)
+        val produced = up.processDirect(
+            input = vocal44kDirect.requireByteBuffer(),
+            inputFrames = inputFrames,
+            output = vocalSrcDirect.requireByteBuffer(),
+        )
+        if (produced > 0) {
+            vocalSrcDirect.getTo(0, vocalSrcScratch, 0, produced * sepCh)
+        }
+        return produced
+    }
+
+    private fun drainUp(up: StreamingResampler, sepCh: Int): Int {
+        if (!up.supportsDirectBuffers) {
+            return up.drain(vocalSrcScratch)
+        }
+        val produced = up.drainDirect(vocalSrcDirect.requireByteBuffer())
+        if (produced > 0) {
+            vocalSrcDirect.getTo(0, vocalSrcScratch, 0, produced * sepCh)
+        }
+        return produced
+    }
 
     private fun resetInternalCursors() {
         accum44kFrames = 0
@@ -1008,6 +1165,7 @@ class CausalStreamingSeparationEngine(
         val pairCount = plan.pairCount
         val discard = minOf(warmup44kRemaining, BLOCK_SAMPLES)
         val emitFrames = minOf(BLOCK_SAMPLES - discard, maxEmitFrames)
+        val native = nativeDsp
 
         val startNs = nanoTimeProvider()
         var nonFiniteRecovered = false
@@ -1018,33 +1176,73 @@ class CausalStreamingSeparationEngine(
                 return false
             }
             val spec = plan.pairs[p]
-            extractPairAlreadySanitized(
-                src = accum44k,
-                channelCount = ch,
-                spec = spec,
-                dstStereo = pairMixScratch,
-            )
-            val recovered = slotPool[p].processBlock(
-                pairIndex = p,
-                sanitizedMixStereo = pairMixScratch,
-                frontEnd = frontEnd,
-                session = session,
-                packedScratch = packedScratch,
-                alignedEnvScratch = alignedEnvScratch,
-                vocalSpecScratch = vocalSpecScratch,
-                vocalRawScratch = vocalRawScratch,
-                vocalOutStereo = pairVocalScratch,
-                delayedMixOutStereo = pairDelayedMixScratch,
-            )
-            if (recovered) nonFiniteRecovered = true
 
-            if (emitFrames > 0) {
-                scatterDirectPairOutput(
-                    spec = spec,
-                    channelCount = ch,
-                    discard = discard,
-                    emitFrames = emitFrames,
+            if (native != null) {
+                val isContiguousStereo = (ch == 2 && !spec.isMono && spec.leftChannel == 0 && spec.rightChannel == 1)
+                if (isContiguousStereo) {
+                    pairMixDirect.putFrom(accum44k, 0, BLOCK_SAMPLES shl 1)
+                } else {
+                    extractPairAlreadySanitized(
+                        src = accum44k,
+                        channelCount = ch,
+                        spec = spec,
+                        dstStereo = pairMixScratch,
+                    )
+                    pairMixDirect.putFrom(pairMixScratch, 0, BLOCK_SAMPLES shl 1)
+                }
+
+                val recovered = native.processPairBlock44kDirect(
+                    pairIndex = p,
+                    stereoInDirect = pairMixDirect.requireByteBuffer(),
+                    vocalOutDirect = pairVocalDirect.requireByteBuffer(),
+                    accompOutDirect = pairAccompDirect.requireByteBuffer(),
                 )
+                if (recovered) nonFiniteRecovered = true
+
+                if (emitFrames > 0) {
+                    if (isContiguousStereo) {
+                        pairVocalDirect.getTo(discard shl 1, outVocalScratch, 0, emitFrames shl 1)
+                        pairAccompDirect.getTo(discard shl 1, outAccompScratch, 0, emitFrames shl 1)
+                    } else {
+                        pairVocalDirect.getTo(discard shl 1, pairVocalScratch, 0, emitFrames shl 1)
+                        pairAccompDirect.getTo(discard shl 1, pairAccompScratch, 0, emitFrames shl 1)
+                        scatterNativeDirectPairOutput(
+                            spec = spec,
+                            channelCount = ch,
+                            emitFrames = emitFrames,
+                        )
+                    }
+                }
+            } else {
+                extractPairAlreadySanitized(
+                    src = accum44k,
+                    channelCount = ch,
+                    spec = spec,
+                    dstStereo = pairMixScratch,
+                )
+                val recovered = slotPool[p].processBlock(
+                    pairIndex = p,
+                    sanitizedMixStereo = pairMixScratch,
+                    frontEnd = frontEnd!!,
+                    session = session,
+                    packedScratch = packedScratch!!,
+                    alignedEnvScratch = alignedEnvScratch!!,
+                    vocalSpecScratch = vocalSpecScratch!!,
+                    sTScratch = sTScratch!!,
+                    vocalOutStereo = pairVocalScratch,
+                    delayedMixOutStereo = pairDelayedMixScratch,
+                )
+                if (recovered) nonFiniteRecovered = true
+
+                if (emitFrames > 0) {
+                    scatterDirectPairOutputFromDelayedMix(
+                        spec = spec,
+                        channelCount = ch,
+                        discard = discard,
+                        emitFrames = emitFrames,
+                        delayedMixStereo = pairDelayedMixScratch!!,
+                    )
+                }
             }
         }
 
@@ -1077,11 +1275,45 @@ class CausalStreamingSeparationEngine(
         return true
     }
 
-    private fun scatterDirectPairOutput(
+    private fun scatterNativeDirectPairOutput(
+        spec: PairSpec,
+        channelCount: Int,
+        emitFrames: Int,
+    ) {
+        if (!spec.isMono) {
+            val lCh = spec.leftChannel
+            val rCh = spec.rightChannel
+            var s2 = 0
+            var outBase = 0
+            for (f in 0 until emitFrames) {
+                outVocalScratch[outBase + lCh] = pairVocalScratch[s2]
+                outVocalScratch[outBase + rCh] = pairVocalScratch[s2 + 1]
+                outAccompScratch[outBase + lCh] = pairAccompScratch[s2]
+                outAccompScratch[outBase + rCh] = pairAccompScratch[s2 + 1]
+                s2 += 2
+                outBase += channelCount
+            }
+        } else {
+            val mCh = spec.leftChannel
+            var s2 = 0
+            var outBase = 0
+            for (f in 0 until emitFrames) {
+                // Input was duplicated (M, M), so dL == dR == M_delayed and aL + vL == aR + vR == M_delayed.
+                // Averaging both vocal and accomp channels preserves v + a == M_delayed.
+                outVocalScratch[outBase + mCh] = 0.5f * (pairVocalScratch[s2] + pairVocalScratch[s2 + 1])
+                outAccompScratch[outBase + mCh] = 0.5f * (pairAccompScratch[s2] + pairAccompScratch[s2 + 1])
+                s2 += 2
+                outBase += channelCount
+            }
+        }
+    }
+
+    private fun scatterDirectPairOutputFromDelayedMix(
         spec: PairSpec,
         channelCount: Int,
         discard: Int,
         emitFrames: Int,
+        delayedMixStereo: FloatArray,
     ) {
         if (!spec.isMono) {
             val lCh = spec.leftChannel
@@ -1091,8 +1323,8 @@ class CausalStreamingSeparationEngine(
             for (f in 0 until emitFrames) {
                 val vL = pairVocalScratch[s2]
                 val vR = pairVocalScratch[s2 + 1]
-                val dL = pairDelayedMixScratch[s2]
-                val dR = pairDelayedMixScratch[s2 + 1]
+                val dL = delayedMixStereo[s2]
+                val dR = delayedMixStereo[s2 + 1]
                 outVocalScratch[outBase + lCh] = vL
                 outVocalScratch[outBase + rCh] = vR
                 outAccompScratch[outBase + lCh] = dL - vL
@@ -1107,7 +1339,7 @@ class CausalStreamingSeparationEngine(
             for (f in 0 until emitFrames) {
                 // Fold duplicated (M, M) prediction via 0.5*(vL + vR) and keep exact residual a = d - v.
                 val v = 0.5f * (pairVocalScratch[s2] + pairVocalScratch[s2 + 1])
-                val d = pairDelayedMixScratch[s2]
+                val d = delayedMixStereo[s2]
                 outVocalScratch[outBase + mCh] = v
                 outAccompScratch[outBase + mCh] = d - v
                 s2 += 2
@@ -1127,6 +1359,7 @@ class CausalStreamingSeparationEngine(
         onOutput: StemOutputConsumer,
     ): Boolean {
         val ch = plan.channelCount
+        val sepCh = sepPhysChannels.size
         val down = downResampler!!
         val queue = drySrcQueue!!
         var consumed = 0
@@ -1150,7 +1383,7 @@ class CausalStreamingSeparationEngine(
                 channelCount = ch,
                 dstCompact = downInScratch,
             )
-            val downFrames = down.process(downInScratch, chunk, downOutScratch)
+            val downFrames = resampleDown(down, chunk, sepCh)
             if (downFrames > 0) {
                 val ok = feedResampledCompact44k(
                     plan = plan,
@@ -1228,6 +1461,7 @@ class CausalStreamingSeparationEngine(
         val sepCh = sepPhysChannels.size
         val discard = minOf(warmup44kRemaining, BLOCK_SAMPLES)
         val emit44k = minOf(BLOCK_SAMPLES - discard, maxEmit44kFrames)
+        val native = nativeDsp
 
         val startNs = nanoTimeProvider()
         var nonFiniteRecovered = false
@@ -1239,45 +1473,75 @@ class CausalStreamingSeparationEngine(
             }
             val spec = plan.pairs[p]
             val compactOff = pairCompactOffset[p]
-            extractCompactPair44k(
-                srcCompact = accum44k,
-                sepCh = sepCh,
-                compactOffset = compactOff,
-                isMono = spec.isMono,
-                dstStereo = pairMixScratch,
-            )
-            val recovered = slotPool[p].processBlock(
-                pairIndex = p,
-                sanitizedMixStereo = pairMixScratch,
-                frontEnd = frontEnd,
-                session = session,
-                packedScratch = packedScratch,
-                alignedEnvScratch = alignedEnvScratch,
-                vocalSpecScratch = vocalSpecScratch,
-                vocalRawScratch = vocalRawScratch,
-                vocalOutStereo = pairVocalScratch,
-                delayedMixOutStereo = pairDelayedMixScratch,
-            )
-            if (recovered) nonFiniteRecovered = true
 
-            if (emit44k > 0) {
-                if (!spec.isMono) {
-                    var s2 = discard shl 1
-                    var dst = compactOff
-                    for (f in 0 until emit44k) {
-                        vocal44kScratch[dst] = pairVocalScratch[s2]
-                        vocal44kScratch[dst + 1] = pairVocalScratch[s2 + 1]
-                        s2 += 2
-                        dst += sepCh
-                    }
+            if (native != null) {
+                val isContiguousStereo = (sepCh == 2 && !spec.isMono && compactOff == 0)
+                if (isContiguousStereo) {
+                    pairMixDirect.putFrom(accum44k, 0, BLOCK_SAMPLES shl 1)
                 } else {
-                    var s2 = discard shl 1
-                    var dst = compactOff
-                    for (f in 0 until emit44k) {
-                        vocal44kScratch[dst] = 0.5f * (pairVocalScratch[s2] + pairVocalScratch[s2 + 1])
-                        s2 += 2
-                        dst += sepCh
+                    extractCompactPair44k(
+                        srcCompact = accum44k,
+                        sepCh = sepCh,
+                        compactOffset = compactOff,
+                        isMono = spec.isMono,
+                        dstStereo = pairMixScratch,
+                    )
+                    pairMixDirect.putFrom(pairMixScratch, 0, BLOCK_SAMPLES shl 1)
+                }
+
+                // Pass accompOutDirect = null so C++ skips unused 44.1 kHz residual subtraction.
+                val recovered = native.processPairBlock44kDirect(
+                    pairIndex = p,
+                    stereoInDirect = pairMixDirect.requireByteBuffer(),
+                    vocalOutDirect = pairVocalDirect.requireByteBuffer(),
+                    accompOutDirect = null,
+                )
+                if (recovered) nonFiniteRecovered = true
+
+                if (emit44k > 0) {
+                    if (isContiguousStereo) {
+                        pairVocalDirect.getTo(discard shl 1, vocal44kScratch, 0, emit44k shl 1)
+                    } else {
+                        pairVocalDirect.getTo(discard shl 1, pairVocalScratch, 0, emit44k shl 1)
+                        scatterCompactVocal44k(
+                            isMono = spec.isMono,
+                            compactOff = compactOff,
+                            sepCh = sepCh,
+                            srcStartFloat = 0,
+                            emit44k = emit44k,
+                        )
                     }
+                }
+            } else {
+                extractCompactPair44k(
+                    srcCompact = accum44k,
+                    sepCh = sepCh,
+                    compactOffset = compactOff,
+                    isMono = spec.isMono,
+                    dstStereo = pairMixScratch,
+                )
+                val recovered = slotPool[p].processBlock(
+                    pairIndex = p,
+                    sanitizedMixStereo = pairMixScratch,
+                    frontEnd = frontEnd!!,
+                    session = session,
+                    packedScratch = packedScratch!!,
+                    alignedEnvScratch = alignedEnvScratch!!,
+                    vocalSpecScratch = vocalSpecScratch!!,
+                    sTScratch = sTScratch!!,
+                    vocalOutStereo = pairVocalScratch,
+                    delayedMixOutStereo = null,
+                )
+                if (recovered) nonFiniteRecovered = true
+
+                if (emit44k > 0) {
+                    scatterCompactVocal44k(
+                        isMono = spec.isMono,
+                        compactOff = compactOff,
+                        sepCh = sepCh,
+                        srcStartFloat = discard shl 1,
+                        emit44k = emit44k,
+                    )
                 }
             }
         }
@@ -1292,7 +1556,7 @@ class CausalStreamingSeparationEngine(
         if (emit44k > 0) {
             totalEmitted44kFrames += emit44k
             val up = upResampler!!
-            val upProduced = up.process(vocal44kScratch, emit44k, vocalSrcScratch)
+            val upProduced = resampleUp(up, emit44k, sepCh)
             val remainingSrc = (totalInputFrames - totalOutputFrames).toInt()
             emittedSrc = minOf(upProduced, remainingSrc)
             if (emittedSrc > 0) {
@@ -1316,12 +1580,40 @@ class CausalStreamingSeparationEngine(
         return true
     }
 
+    private fun scatterCompactVocal44k(
+        isMono: Boolean,
+        compactOff: Int,
+        sepCh: Int,
+        srcStartFloat: Int,
+        emit44k: Int,
+    ) {
+        if (!isMono) {
+            var s2 = srcStartFloat
+            var dst = compactOff
+            for (f in 0 until emit44k) {
+                vocal44kScratch[dst] = pairVocalScratch[s2]
+                vocal44kScratch[dst + 1] = pairVocalScratch[s2 + 1]
+                s2 += 2
+                dst += sepCh
+            }
+        } else {
+            var s2 = srcStartFloat
+            var dst = compactOff
+            for (f in 0 until emit44k) {
+                vocal44kScratch[dst] = 0.5f * (pairVocalScratch[s2] + pairVocalScratch[s2 + 1])
+                s2 += 2
+                dst += sepCh
+            }
+        }
+    }
+
     private fun primeSlotsFromCompact44k(
         plan: ChannelPairPlan,
         compact44k: FloatArray,
         frameCount: Int,
         sepCh: Int,
     ) {
+        val native = nativeDsp
         var offset = 0
         while (offset < frameCount) {
             val chunk = minOf(BLOCK_SAMPLES, frameCount - offset)
@@ -1346,7 +1638,12 @@ class CausalStreamingSeparationEngine(
                         dst += 2
                     }
                 }
-                slotPool[p].primeChunk(pairMixScratch, chunk)
+                if (native != null) {
+                    pairMixDirect.putFrom(pairMixScratch, 0, chunk shl 1)
+                    native.primePairHistory44kDirect(p, pairMixDirect.requireByteBuffer(), 0, chunk)
+                } else {
+                    slotPool[p].primeChunk(pairMixScratch, chunk)
+                }
             }
             offset += chunk
         }
@@ -1389,20 +1686,20 @@ class CausalStreamingSeparationEngine(
                 rtf = elapsedMs / budgetMs,
                 pairCount = pairCount,
                 nonFiniteRecovered = nonFiniteRecovered,
-            )
+            ),
         )
     }
 
     companion object {
-        const val MODEL_SAMPLE_RATE_HZ = CausalBand5ModelContract.SAMPLE_RATE_HZ
-        const val FRAMES_PER_BLOCK = CausalBand5ModelContract.FRAMES_PER_BLOCK
-        const val BLOCK_SAMPLES = CausalBand5ModelContract.BLOCK_SAMPLES
-        const val WOLA_DELAY_SAMPLES = CausalBand5ModelContract.WOLA_DELAY_SAMPLES
+        const val MODEL_SAMPLE_RATE_HZ = BsLocoRgModelContract.SAMPLE_RATE_HZ
+        const val FRAMES_PER_BLOCK = BsLocoRgModelContract.FRAMES_PER_BLOCK
+        const val BLOCK_SAMPLES = BsLocoRgModelContract.BLOCK_SAMPLES
+        const val WOLA_DELAY_SAMPLES = BsLocoRgModelContract.WOLA_DELAY_SAMPLES
         const val BASE_BLOCK_BUDGET_MS = BLOCK_SAMPLES * 1000.0 / MODEL_SAMPLE_RATE_HZ
 
-        private const val PACKED_FLOATS = FRAMES_PER_BLOCK * CausalBand5FrontEnd.BINS * 4
-        private const val ALIGNED_ENV_FLOATS = FRAMES_PER_BLOCK * CausalBand5FrontEnd.SHORT_BINS * 4
-        private const val VOCAL_SPEC_FLOATS = FRAMES_PER_BLOCK * CausalBand5FrontEnd.BINS * 4
+        private const val PACKED_FLOATS = FRAMES_PER_BLOCK * BsLocoRgModelContract.BINS * 4
+        private const val ALIGNED_ENV_FLOATS = FRAMES_PER_BLOCK * BsLocoRgModelContract.ENV_BANDS * 4
+        private const val VOCAL_SPEC_FLOATS = FRAMES_PER_BLOCK * BsLocoRgModelContract.BINS * 4
         private const val RESAMPLED_CHUNK_FRAMES = BLOCK_SAMPLES
 
         private val EMPTY_INT_ARRAY = IntArray(0)

@@ -9,7 +9,7 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.exoplayer.audio.AudioOffloadSupport
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.source.MediaSource
-import io.github.wluhwluh.separation.core.model.CausalBand5ModelContract
+import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
 import io.github.wluhwluh.separation.core.model.HashMatchStatus
 import io.github.wluhwluh.separation.core.model.LocalModelState
 import io.github.wluhwluh.separation.core.model.ModelTransferState
@@ -315,7 +315,7 @@ class RealSourceSeparationControllerTest {
     ) : SourceSeparationModelRepository {
         override val pinnedSpec = PinnedReleaseModelSpec(
             modelId = "test-model",
-            contractId = CausalBand5ModelContract.CONTRACT_ID,
+            contractId = BsLocoRgModelContract.CONTRACT_ID,
             releaseTag = "v1.0.0",
             assetFileName = "test.tflite",
             primaryUrl = "https://example.com/test.tflite",

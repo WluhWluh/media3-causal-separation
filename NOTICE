@@ -13,7 +13,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-This project builds upon bs-tfc-tdf-cpu-runtime
-(https://github.com/WluhWluh/bs-tfc-tdf-cpu-runtime), licensed under the
+This project builds upon bs-locorg-cpu-runtime
+(https://github.com/WluhWluh/bs-locorg-cpu-runtime), licensed under the
 Apache License 2.0, which vendors minimal third-party components whose
-respective license texts are preserved in native/bs-tfc-tdf-cpu-runtime/THIRD_PARTY_LICENSES/.
+respective license texts are preserved in native/bs-locorg-cpu-runtime/THIRD_PARTY_LICENSES/.

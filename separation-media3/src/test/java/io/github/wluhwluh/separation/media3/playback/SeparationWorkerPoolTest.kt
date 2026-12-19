@@ -1,7 +1,7 @@
 package io.github.wluhwluh.separation.media3.playback
 
 import android.net.Uri
-import io.github.wluhwluh.separation.core.model.CausalBand5ModelContract
+import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
 import io.github.wluhwluh.separation.core.model.HashMatchStatus
 import io.github.wluhwluh.separation.core.model.LocalModelState
 import io.github.wluhwluh.separation.core.model.ModelTransferState
@@ -32,13 +32,13 @@ import java.util.concurrent.atomic.AtomicReference
 class SeparationWorkerPoolTest {
     private companion object {
         val TEST_MODEL_SPEC = PinnedReleaseModelSpec(
-            modelId = "causal-bs-tfc-tdf-pool539-fp16",
-            contractId = CausalBand5ModelContract.CONTRACT_ID,
-            releaseTag = "v1.0.0",
-            assetFileName = "pool539-200k-fp16.tflite",
-            primaryUrl = "https://example.invalid/pool539-200k-fp16.tflite",
-            expectedByteSize = 2_608_148L,
-            expectedSha256 = "8ee06e8d67d803c30f4068b4267abfc7517fee0b1ece410e10da95f8b247ecd2",
+            modelId = "bs-locorg-unified-200kT-custom-fp16",
+            contractId = BsLocoRgModelContract.CONTRACT_ID,
+            releaseTag = "v2.0.0",
+            assetFileName = "unified-200kT-p3-custom-fp16.tflite",
+            primaryUrl = "https://example.invalid/unified-200kT-p3-custom-fp16.tflite",
+            expectedByteSize = 2_649_928L,
+            expectedSha256 = "5e425ce25227182c5a51db4931dcaa87881146c2cb0bce77879b3881818f1a45",
         )
     }
 
@@ -158,13 +158,13 @@ class SeparationWorkerPoolTest {
 
     private fun presentModelState(): LocalModelState.Present = LocalModelState.Present(
         file = File("fake-model.tflite"),
-        byteSize = 2_608_148L,
+        byteSize = 2_649_928L,
         sha256 = TEST_MODEL_SPEC.expectedSha256,
         hashMatchStatus = HashMatchStatus.MATCHES_PINNED,
     )
 
     private val stereo44k = SeparationAudioFormat(
-        sampleRateHz = CausalBand5ModelContract.SAMPLE_RATE_HZ,
+        sampleRateHz = BsLocoRgModelContract.SAMPLE_RATE_HZ,
         channelCount = 2,
         encoding = PcmEncoding.PCM_16BIT,
     )

@@ -26,7 +26,7 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import io.github.wluhwluh.separation.core.model.CausalBand5ModelContract
+import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
 import io.github.wluhwluh.separation.core.model.HashMatchStatus
 import io.github.wluhwluh.separation.core.model.LocalModelState
 import io.github.wluhwluh.separation.core.model.ModelTransferFailureReason
@@ -851,8 +851,8 @@ class PlaybackSeparationDeviceTest {
     // -------------------------------------------------------------------------
 
     private fun testPinnedSpec() = PinnedReleaseModelSpec(
-        modelId = "causal-bs-tfc-tdf-pool539-fp16",
-        contractId = CausalBand5ModelContract.CONTRACT_ID,
+        modelId = "bs-locorg-unified-200kT-custom-fp16",
+        contractId = BsLocoRgModelContract.CONTRACT_ID,
         releaseTag = OFFICIAL_TAG,
         assetFileName = TEST_MODEL_FILENAME,
         primaryUrl = OFFICIAL_URL,
@@ -1367,11 +1367,11 @@ class PlaybackSeparationDeviceTest {
 
     companion object {
         private const val TAG = "PlaybackSepDeviceTest"
-        private const val TEST_MODEL_FILENAME = "pool539-200k-fp16.tflite"
+        private const val TEST_MODEL_FILENAME = "unified-200kT-p3-custom-fp16.tflite"
         private const val OFFICIAL_URL =
-            "https://github.com/WluhWluh/causal-bs-tfc-tdf/releases/download/v1.0.0/pool539-200k-fp16.tflite"
-        private const val OFFICIAL_TAG = "v1.0.0"
-        private const val OFFICIAL_SHA256 = "8ee06e8d67d803c30f4068b4267abfc7517fee0b1ece410e10da95f8b247ecd2"
-        private const val OFFICIAL_BYTE_SIZE = 2_608_148L
+            "https://github.com/WluhWluh/bs-locorg/releases/download/v2.0.0/unified-200kT-p3-custom-fp16.tflite"
+        private const val OFFICIAL_TAG = "v2.0.0"
+        private const val OFFICIAL_SHA256 = "5e425ce25227182c5a51db4931dcaa87881146c2cb0bce77879b3881818f1a45"
+        private const val OFFICIAL_BYTE_SIZE = 2_649_928L
     }
 }
