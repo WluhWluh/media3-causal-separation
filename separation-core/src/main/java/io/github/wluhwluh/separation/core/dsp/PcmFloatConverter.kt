@@ -8,12 +8,15 @@ import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 /**
- * Lossless-symmetric interleaved PCM <-> normalized Float32 converter for all 9 linear PCM
- * encodings supported by Media3.
+ * Lossless-symmetric, zero-allocation interleaved PCM <-> normalized Float32 converter for all 9
+ * linear PCM encodings supported by Media3.
  *
  * Uses symmetric scaling (`32768f` for 16-bit, `8388608f` for 24-bit, `2147483648.0` for 32-bit)
  * with rounding and hard clamping to avoid attenuation bias and wrap-around pops.
  * Non-finite float inputs/outputs (`NaN`, `±Infinity`) are sanitized to `0f`.
+ *
+ * Uses absolute offset indexing with saved/restored [ByteOrder] so hot audio-thread calls perform
+ * zero `ByteBuffer.duplicate()` object allocations.
  */
 object PcmFloatConverter {
 
@@ -36,8 +39,8 @@ object PcmFloatConverter {
     }
 
     /**
-     * Reads [frameCount] interleaved frames from [source] (advancing its position) into
-     * [dest] starting at [destOffset].
+     * Reads [frameCount] interleaved frames from [source] (advancing its position while preserving
+     * its [ByteOrder]) into [dest] starting at [destOffset].
      *
      * @return Number of non-finite (`NaN`/`Infinity`) samples sanitized to `0f` during conversion.
      */
@@ -60,7 +63,8 @@ object PcmFloatConverter {
             "dest bounds exceeded: offset=$destOffset, samples=$totalSamples, size=${dest.size}"
         }
 
-        val dup = source.duplicate()
+        val startPos = source.position()
+        var pos = startPos
         var outIdx = destOffset
         var nonFiniteCount = 0
 
@@ -68,30 +72,35 @@ object PcmFloatConverter {
             PcmEncoding.PCM_8BIT -> {
                 // Android/WAV 8-bit PCM is unsigned [0, 255] centered at 128.
                 for (i in 0 until totalSamples) {
-                    val unsigned = dup.get().toInt() and 0xFF
+                    val unsigned = source.get(pos++).toInt() and 0xFF
                     dest[outIdx++] = (unsigned - 128) * INV_SCALE_8
                 }
             }
 
             PcmEncoding.PCM_16BIT -> {
-                dup.order(ByteOrder.LITTLE_ENDIAN)
-                for (i in 0 until totalSamples) {
-                    dest[outIdx++] = dup.short * INV_SCALE_16
+                withByteOrder(source, ByteOrder.LITTLE_ENDIAN) {
+                    for (i in 0 until totalSamples) {
+                        dest[outIdx++] = source.getShort(pos) * INV_SCALE_16
+                        pos += 2
+                    }
                 }
             }
 
             PcmEncoding.PCM_16BIT_BE -> {
-                dup.order(ByteOrder.BIG_ENDIAN)
-                for (i in 0 until totalSamples) {
-                    dest[outIdx++] = dup.short * INV_SCALE_16
+                withByteOrder(source, ByteOrder.BIG_ENDIAN) {
+                    for (i in 0 until totalSamples) {
+                        dest[outIdx++] = source.getShort(pos) * INV_SCALE_16
+                        pos += 2
+                    }
                 }
             }
 
             PcmEncoding.PCM_24BIT -> {
                 for (i in 0 until totalSamples) {
-                    val b0 = dup.get().toInt() and 0xFF
-                    val b1 = dup.get().toInt() and 0xFF
-                    val b2 = dup.get().toInt() // sign-extended MSB
+                    val b0 = source.get(pos).toInt() and 0xFF
+                    val b1 = source.get(pos + 1).toInt() and 0xFF
+                    val b2 = source.get(pos + 2).toInt() // sign-extended MSB
+                    pos += 3
                     val sample24 = (b2 shl 16) or (b1 shl 8) or b0
                     dest[outIdx++] = sample24 * INV_SCALE_24
                 }
@@ -99,62 +108,72 @@ object PcmFloatConverter {
 
             PcmEncoding.PCM_24BIT_BE -> {
                 for (i in 0 until totalSamples) {
-                    val b0 = dup.get().toInt() // sign-extended MSB
-                    val b1 = dup.get().toInt() and 0xFF
-                    val b2 = dup.get().toInt() and 0xFF
+                    val b0 = source.get(pos).toInt() // sign-extended MSB
+                    val b1 = source.get(pos + 1).toInt() and 0xFF
+                    val b2 = source.get(pos + 2).toInt() and 0xFF
+                    pos += 3
                     val sample24 = (b0 shl 16) or (b1 shl 8) or b2
                     dest[outIdx++] = sample24 * INV_SCALE_24
                 }
             }
 
             PcmEncoding.PCM_32BIT -> {
-                dup.order(ByteOrder.LITTLE_ENDIAN)
-                for (i in 0 until totalSamples) {
-                    dest[outIdx++] = (dup.int.toDouble() * INV_SCALE_32).toFloat()
+                withByteOrder(source, ByteOrder.LITTLE_ENDIAN) {
+                    for (i in 0 until totalSamples) {
+                        dest[outIdx++] = (source.getInt(pos).toDouble() * INV_SCALE_32).toFloat()
+                        pos += 4
+                    }
                 }
             }
 
             PcmEncoding.PCM_32BIT_BE -> {
-                dup.order(ByteOrder.BIG_ENDIAN)
-                for (i in 0 until totalSamples) {
-                    dest[outIdx++] = (dup.int.toDouble() * INV_SCALE_32).toFloat()
+                withByteOrder(source, ByteOrder.BIG_ENDIAN) {
+                    for (i in 0 until totalSamples) {
+                        dest[outIdx++] = (source.getInt(pos).toDouble() * INV_SCALE_32).toFloat()
+                        pos += 4
+                    }
                 }
             }
 
             PcmEncoding.PCM_FLOAT -> {
-                dup.order(ByteOrder.LITTLE_ENDIAN)
-                for (i in 0 until totalSamples) {
-                    val v = dup.float
-                    if (v.isFinite()) {
-                        dest[outIdx++] = v
-                    } else {
-                        nonFiniteCount++
-                        dest[outIdx++] = 0f
+                withByteOrder(source, ByteOrder.LITTLE_ENDIAN) {
+                    for (i in 0 until totalSamples) {
+                        val v = source.getFloat(pos)
+                        pos += 4
+                        if (v.isFinite()) {
+                            dest[outIdx++] = v
+                        } else {
+                            nonFiniteCount++
+                            dest[outIdx++] = 0f
+                        }
                     }
                 }
             }
 
             PcmEncoding.PCM_64BIT_FLOAT -> {
-                dup.order(ByteOrder.LITTLE_ENDIAN)
-                for (i in 0 until totalSamples) {
-                    val v = dup.double.toFloat()
-                    if (v.isFinite()) {
-                        dest[outIdx++] = v
-                    } else {
-                        nonFiniteCount++
-                        dest[outIdx++] = 0f
+                withByteOrder(source, ByteOrder.LITTLE_ENDIAN) {
+                    for (i in 0 until totalSamples) {
+                        val v = source.getDouble(pos).toFloat()
+                        pos += 8
+                        if (v.isFinite()) {
+                            dest[outIdx++] = v
+                        } else {
+                            nonFiniteCount++
+                            dest[outIdx++] = 0f
+                        }
                     }
                 }
             }
         }
 
-        source.position(dup.position())
+        source.position(startPos + totalBytes)
         return nonFiniteCount
     }
 
     /**
      * Writes [frameCount] interleaved frames from [source] starting at [sourceOffset] into
-     * [dest] (advancing its position). Non-finite samples are safely written as `0`.
+     * [dest] (advancing its position while preserving its [ByteOrder]). Non-finite samples are
+     * safely written as `0`.
      */
     fun floatToPcm(
         source: FloatArray,
@@ -175,7 +194,8 @@ object PcmFloatConverter {
             "Insufficient dest bytes: remaining=${dest.remaining()}, required=$totalBytes"
         }
 
-        val dup = dest.duplicate()
+        val startPos = dest.position()
+        var pos = startPos
         var inIdx = sourceOffset
 
         when (encoding) {
@@ -183,25 +203,29 @@ object PcmFloatConverter {
                 for (i in 0 until totalSamples) {
                     val s = sanitize(source[inIdx++])
                     val q = (s * SCALE_8).roundToInt().coerceIn(-128, 127) + 128
-                    dup.put(q.toByte())
+                    dest.put(pos++, q.toByte())
                 }
             }
 
             PcmEncoding.PCM_16BIT -> {
-                dup.order(ByteOrder.LITTLE_ENDIAN)
-                for (i in 0 until totalSamples) {
-                    val s = sanitize(source[inIdx++])
-                    val q = (s * SCALE_16).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                    dup.putShort(q.toShort())
+                withByteOrder(dest, ByteOrder.LITTLE_ENDIAN) {
+                    for (i in 0 until totalSamples) {
+                        val s = sanitize(source[inIdx++])
+                        val q = (s * SCALE_16).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                        dest.putShort(pos, q.toShort())
+                        pos += 2
+                    }
                 }
             }
 
             PcmEncoding.PCM_16BIT_BE -> {
-                dup.order(ByteOrder.BIG_ENDIAN)
-                for (i in 0 until totalSamples) {
-                    val s = sanitize(source[inIdx++])
-                    val q = (s * SCALE_16).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                    dup.putShort(q.toShort())
+                withByteOrder(dest, ByteOrder.BIG_ENDIAN) {
+                    for (i in 0 until totalSamples) {
+                        val s = sanitize(source[inIdx++])
+                        val q = (s * SCALE_16).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                        dest.putShort(pos, q.toShort())
+                        pos += 2
+                    }
                 }
             }
 
@@ -209,9 +233,10 @@ object PcmFloatConverter {
                 for (i in 0 until totalSamples) {
                     val s = sanitize(source[inIdx++])
                     val q = (s * SCALE_24).roundToInt().coerceIn(INT24_MIN, INT24_MAX)
-                    dup.put((q and 0xFF).toByte())
-                    dup.put(((q ushr 8) and 0xFF).toByte())
-                    dup.put(((q ushr 16) and 0xFF).toByte())
+                    dest.put(pos, (q and 0xFF).toByte())
+                    dest.put(pos + 1, ((q ushr 8) and 0xFF).toByte())
+                    dest.put(pos + 2, ((q ushr 16) and 0xFF).toByte())
+                    pos += 3
                 }
             }
 
@@ -219,52 +244,79 @@ object PcmFloatConverter {
                 for (i in 0 until totalSamples) {
                     val s = sanitize(source[inIdx++])
                     val q = (s * SCALE_24).roundToInt().coerceIn(INT24_MIN, INT24_MAX)
-                    dup.put(((q ushr 16) and 0xFF).toByte())
-                    dup.put(((q ushr 8) and 0xFF).toByte())
-                    dup.put((q and 0xFF).toByte())
+                    dest.put(pos, ((q ushr 16) and 0xFF).toByte())
+                    dest.put(pos + 1, ((q ushr 8) and 0xFF).toByte())
+                    dest.put(pos + 2, (q and 0xFF).toByte())
+                    pos += 3
                 }
             }
 
             PcmEncoding.PCM_32BIT -> {
-                dup.order(ByteOrder.LITTLE_ENDIAN)
-                for (i in 0 until totalSamples) {
-                    val s = sanitize(source[inIdx++])
-                    val q = (s.toDouble() * SCALE_32)
-                        .roundToLong()
-                        .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())
-                        .toInt()
-                    dup.putInt(q)
+                withByteOrder(dest, ByteOrder.LITTLE_ENDIAN) {
+                    for (i in 0 until totalSamples) {
+                        val s = sanitize(source[inIdx++])
+                        val q = (s.toDouble() * SCALE_32)
+                            .roundToLong()
+                            .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())
+                            .toInt()
+                        dest.putInt(pos, q)
+                        pos += 4
+                    }
                 }
             }
 
             PcmEncoding.PCM_32BIT_BE -> {
-                dup.order(ByteOrder.BIG_ENDIAN)
-                for (i in 0 until totalSamples) {
-                    val s = sanitize(source[inIdx++])
-                    val q = (s.toDouble() * SCALE_32)
-                        .roundToLong()
-                        .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())
-                        .toInt()
-                    dup.putInt(q)
+                withByteOrder(dest, ByteOrder.BIG_ENDIAN) {
+                    for (i in 0 until totalSamples) {
+                        val s = sanitize(source[inIdx++])
+                        val q = (s.toDouble() * SCALE_32)
+                            .roundToLong()
+                            .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())
+                            .toInt()
+                        dest.putInt(pos, q)
+                        pos += 4
+                    }
                 }
             }
 
             PcmEncoding.PCM_FLOAT -> {
-                dup.order(ByteOrder.LITTLE_ENDIAN)
-                for (i in 0 until totalSamples) {
-                    dup.putFloat(sanitize(source[inIdx++]))
+                withByteOrder(dest, ByteOrder.LITTLE_ENDIAN) {
+                    for (i in 0 until totalSamples) {
+                        dest.putFloat(pos, sanitize(source[inIdx++]))
+                        pos += 4
+                    }
                 }
             }
 
             PcmEncoding.PCM_64BIT_FLOAT -> {
-                dup.order(ByteOrder.LITTLE_ENDIAN)
-                for (i in 0 until totalSamples) {
-                    dup.putDouble(sanitize(source[inIdx++]).toDouble())
+                withByteOrder(dest, ByteOrder.LITTLE_ENDIAN) {
+                    for (i in 0 until totalSamples) {
+                        dest.putDouble(pos, sanitize(source[inIdx++]).toDouble())
+                        pos += 8
+                    }
                 }
             }
         }
 
-        dest.position(dup.position())
+        dest.position(startPos + totalBytes)
+    }
+
+    private inline fun withByteOrder(
+        buffer: ByteBuffer,
+        requiredOrder: ByteOrder,
+        block: () -> Unit,
+    ) {
+        val originalOrder = buffer.order()
+        if (originalOrder === requiredOrder) {
+            block()
+            return
+        }
+        buffer.order(requiredOrder)
+        try {
+            block()
+        } finally {
+            buffer.order(originalOrder)
+        }
     }
 
     private fun sanitize(value: Float): Float = if (value.isFinite()) value else 0f

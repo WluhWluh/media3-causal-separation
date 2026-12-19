@@ -1,16 +1,22 @@
 package io.github.wluhwluh.separation.media3.playback
 
 import io.github.wluhwluh.separation.core.dsp.PcmFloatConverter
+import io.github.wluhwluh.separation.core.model.PcmEncoding
 import io.github.wluhwluh.separation.core.model.SeparationAudioFormat
 import io.github.wluhwluh.separation.core.model.SourceSeparationMixCurve
 import io.github.wluhwluh.separation.core.model.StemMixGains
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
  * Zero-allocation real-time stem mixer applying a short anti-zipper gain ramp (~5 ms) and
  * quantizing back to the stream's original PCM bit depth.
+ *
+ * In steady state (`remainingRampFrames == 0`), `PCM_16BIT` and `PCM_FLOAT` outputs execute a
+ * single-pass fused `mix + sanitize + quantize` directly into `destPcm`, skipping intermediate
+ * `mixScratch` traffic completely.
  */
 internal class StemGainRampMixer(
     private val rampDurationMs: Double = DEFAULT_RAMP_DURATION_MS,
@@ -154,7 +160,8 @@ internal class StemGainRampMixer(
 
     /**
      * Mixes [frameCount] interleaved frames and quantizes them into [destPcm] in the configured
-     * stream's original PCM bit depth, advancing [destPcm]'s position.
+     * stream's original PCM bit depth, advancing [destPcm]'s position while preserving its
+     * [ByteOrder].
      */
     fun mixToPcm(
         vocalInterleaved: FloatArray,
@@ -165,6 +172,38 @@ internal class StemGainRampMixer(
     ) {
         val format = checkNotNull(activeFormat) { "StemGainRampMixer not configured" }
         if (frameCount <= 0) return
+
+        // Steady-state single-pass fused mix + quantize for the two dominant Media3 PCM encodings.
+        if (remainingRampFrames == 0) {
+            when (format.encoding) {
+                PcmEncoding.PCM_16BIT -> {
+                    mixSteadyToPcm16Le(
+                        vocalInterleaved = vocalInterleaved,
+                        accompInterleaved = accompInterleaved,
+                        frameCount = frameCount,
+                        channelCount = format.channelCount,
+                        srcOffsetFrames = srcOffsetFrames,
+                        destPcm = destPcm,
+                    )
+                    return
+                }
+
+                PcmEncoding.PCM_FLOAT -> {
+                    mixSteadyToPcmFloatLe(
+                        vocalInterleaved = vocalInterleaved,
+                        accompInterleaved = accompInterleaved,
+                        frameCount = frameCount,
+                        channelCount = format.channelCount,
+                        srcOffsetFrames = srcOffsetFrames,
+                        destPcm = destPcm,
+                    )
+                    return
+                }
+
+                else -> Unit
+            }
+        }
+
         val requiredFloats = frameCount * format.channelCount
         if (mixScratch.size < requiredFloats) {
             mixScratch = FloatArray(requiredFloats)
@@ -187,9 +226,112 @@ internal class StemGainRampMixer(
         )
     }
 
+    private fun mixSteadyToPcm16Le(
+        vocalInterleaved: FloatArray,
+        accompInterleaved: FloatArray,
+        frameCount: Int,
+        channelCount: Int,
+        srcOffsetFrames: Int,
+        destPcm: ByteBuffer,
+    ) {
+        val srcStart = srcOffsetFrames * channelCount
+        val totalSamples = frameCount * channelCount
+        val totalBytes = totalSamples * 2
+        require(srcOffsetFrames >= 0 && srcStart + totalSamples <= vocalInterleaved.size && srcStart + totalSamples <= accompInterleaved.size) {
+            "Stem input bounds exceeded: srcOffsetFrames=$srcOffsetFrames, frameCount=$frameCount, ch=$channelCount"
+        }
+        require(destPcm.remaining() >= totalBytes) {
+            "Insufficient dest bytes: remaining=${destPcm.remaining()}, required=$totalBytes"
+        }
+
+        val vg = currentVocalGain
+        val ag = currentAccompGain
+        val startPos = destPcm.position()
+        val origOrder = destPcm.order()
+        var s = srcStart
+        val end = srcStart + totalSamples
+        var pos = startPos
+
+        if (origOrder === ByteOrder.LITTLE_ENDIAN) {
+            while (s < end) {
+                val mixed = vocalInterleaved[s] * vg + accompInterleaved[s] * ag
+                val sanitized = if (mixed.isFinite()) mixed else 0.0f
+                val q = (sanitized * SCALE_16).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                destPcm.putShort(pos, q.toShort())
+                pos += 2
+                s++
+            }
+        } else {
+            destPcm.order(ByteOrder.LITTLE_ENDIAN)
+            try {
+                while (s < end) {
+                    val mixed = vocalInterleaved[s] * vg + accompInterleaved[s] * ag
+                    val sanitized = if (mixed.isFinite()) mixed else 0.0f
+                    val q = (sanitized * SCALE_16).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                    destPcm.putShort(pos, q.toShort())
+                    pos += 2
+                    s++
+                }
+            } finally {
+                destPcm.order(origOrder)
+            }
+        }
+        destPcm.position(startPos + totalBytes)
+    }
+
+    private fun mixSteadyToPcmFloatLe(
+        vocalInterleaved: FloatArray,
+        accompInterleaved: FloatArray,
+        frameCount: Int,
+        channelCount: Int,
+        srcOffsetFrames: Int,
+        destPcm: ByteBuffer,
+    ) {
+        val srcStart = srcOffsetFrames * channelCount
+        val totalSamples = frameCount * channelCount
+        val totalBytes = totalSamples * 4
+        require(srcOffsetFrames >= 0 && srcStart + totalSamples <= vocalInterleaved.size && srcStart + totalSamples <= accompInterleaved.size) {
+            "Stem input bounds exceeded: srcOffsetFrames=$srcOffsetFrames, frameCount=$frameCount, ch=$channelCount"
+        }
+        require(destPcm.remaining() >= totalBytes) {
+            "Insufficient dest bytes: remaining=${destPcm.remaining()}, required=$totalBytes"
+        }
+
+        val vg = currentVocalGain
+        val ag = currentAccompGain
+        val startPos = destPcm.position()
+        val origOrder = destPcm.order()
+        var s = srcStart
+        val end = srcStart + totalSamples
+        var pos = startPos
+
+        if (origOrder === ByteOrder.LITTLE_ENDIAN) {
+            while (s < end) {
+                val mixed = vocalInterleaved[s] * vg + accompInterleaved[s] * ag
+                destPcm.putFloat(pos, if (mixed.isFinite()) mixed else 0.0f)
+                pos += 4
+                s++
+            }
+        } else {
+            destPcm.order(ByteOrder.LITTLE_ENDIAN)
+            try {
+                while (s < end) {
+                    val mixed = vocalInterleaved[s] * vg + accompInterleaved[s] * ag
+                    destPcm.putFloat(pos, if (mixed.isFinite()) mixed else 0.0f)
+                    pos += 4
+                    s++
+                }
+            } finally {
+                destPcm.order(origOrder)
+            }
+        }
+        destPcm.position(startPos + totalBytes)
+    }
+
     companion object {
         const val DEFAULT_RAMP_DURATION_MS: Double = 5.0
         private const val GAIN_EPSILON: Float = 1e-6f
+        private const val SCALE_16: Float = 32_768.0f
         private val EMPTY_FLOATS = FloatArray(0)
 
         private fun sanitizeGain(value: Float): Float {

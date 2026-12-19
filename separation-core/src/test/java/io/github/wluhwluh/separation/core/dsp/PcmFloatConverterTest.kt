@@ -165,4 +165,32 @@ class PcmFloatConverterTest {
         assertEquals(18, fmt.frameSizeBytes)
         assertEquals(2, PcmFloatConverter.availableFrames(ByteBuffer.allocate(40), fmt))
     }
+
+    @Test
+    fun `zero-alloc absolute indexing preserves non-zero buffer positions and caller ByteOrder across encodings`() {
+        val samples = floatArrayOf(-0.75f, 0.25f, 0.5f, -0.125f)
+        for (enc in listOf(
+            PcmEncoding.PCM_16BIT,
+            PcmEncoding.PCM_16BIT_BE,
+            PcmEncoding.PCM_32BIT,
+            PcmEncoding.PCM_32BIT_BE,
+            PcmEncoding.PCM_FLOAT,
+            PcmEncoding.PCM_64BIT_FLOAT,
+        )) {
+            val leadPad = 8
+            val payloadBytes = samples.size * enc.bytesPerSample
+            val buf = ByteBuffer.allocate(leadPad + payloadBytes + 4).order(ByteOrder.BIG_ENDIAN)
+            buf.position(leadPad)
+            PcmFloatConverter.floatToPcm(samples, 0, buf, frameCount = 2, channelCount = 2, encoding = enc)
+            assertEquals(ByteOrder.BIG_ENDIAN, buf.order())
+            assertEquals(leadPad + payloadBytes, buf.position())
+
+            buf.position(leadPad)
+            val roundTrip = FloatArray(samples.size)
+            PcmFloatConverter.pcmToFloat(buf, roundTrip, 0, frameCount = 2, channelCount = 2, encoding = enc)
+            assertEquals(ByteOrder.BIG_ENDIAN, buf.order())
+            assertEquals(leadPad + payloadBytes, buf.position())
+            assertArrayEquals(samples, roundTrip, 1e-4f)
+        }
+    }
 }

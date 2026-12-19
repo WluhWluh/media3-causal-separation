@@ -301,6 +301,48 @@ class PlaybackSeparationPrimitivesTest {
         }
     }
 
+    @Test
+    fun stemGainRampMixerSteadyFusedPcm16AndFloatMatchReferenceBitForBitAndPreserveOrder() {
+        val gains = StemMixGains(vocalGain = 0.75f, accompGain = 0.4f)
+        val v = floatArrayOf(
+            0.1f, -0.2f, // skipped frame 0 (srcOffsetFrames = 1)
+            0.6f, -0.8f,
+            1.5f, -1.6f, // hard-clip range
+            Float.NaN, Float.POSITIVE_INFINITY, // non-finite sanitization
+            -0.333f, 0.25f,
+        )
+        val a = floatArrayOf(
+            0.0f, 0.0f,
+            0.5f, -0.5f,
+            1.2f, -1.2f,
+            0.2f, -0.2f,
+            0.125f, -0.5f,
+        )
+
+        for (enc in listOf(PcmEncoding.PCM_16BIT, PcmEncoding.PCM_FLOAT)) {
+            val fmt = SeparationAudioFormat(44_100, 2, enc)
+            val fusedMixer = StemGainRampMixer()
+            fusedMixer.configure(fmt, gains)
+            assertFalse(fusedMixer.isRamping)
+
+            val refMixer = StemGainRampMixer()
+            refMixer.configure(fmt, gains)
+            val refFloats = FloatArray(4 * 2)
+            refMixer.mixToFloat(v, a, frameCount = 4, destMixed = refFloats, srcOffsetFrames = 1)
+            val refBuf = ByteBuffer.allocate(8 + 4 * fmt.frameSizeBytes).order(ByteOrder.BIG_ENDIAN)
+            refBuf.position(8)
+            PcmFloatConverter.floatToPcm(refFloats, 0, refBuf, frameCount = 4, channelCount = 2, encoding = enc)
+
+            val fusedBuf = ByteBuffer.allocate(8 + 4 * fmt.frameSizeBytes).order(ByteOrder.BIG_ENDIAN)
+            fusedBuf.position(8)
+            fusedMixer.mixToPcm(v, a, frameCount = 4, destPcm = fusedBuf, srcOffsetFrames = 1)
+
+            assertEquals("Caller ByteOrder must be preserved for $enc", ByteOrder.BIG_ENDIAN, fusedBuf.order())
+            assertEquals("Position must match reference for $enc", refBuf.position(), fusedBuf.position())
+            assertArrayEquals("Fused steady-state $enc bytes diverged from reference", refBuf.array(), fusedBuf.array())
+        }
+    }
+
     // -------------------------------------------------------------------------
     // DownstreamLatencyCalibrator
     // -------------------------------------------------------------------------
