@@ -4,6 +4,7 @@ import android.os.Process
 import io.github.wluhwluh.separation.core.dsp.AudioFormatGate
 import io.github.wluhwluh.separation.core.dsp.AudioFormatValidationResult
 import io.github.wluhwluh.separation.core.dsp.CausalStreamingSeparationEngine
+import io.github.wluhwluh.separation.core.diagnostics.SeparationDiagnostics
 import io.github.wluhwluh.separation.core.model.BlockProcessMetrics
 import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
 import io.github.wluhwluh.separation.core.model.EngineFormatFailureReason
@@ -127,6 +128,7 @@ internal class SeparationWorkerPool(
             val format: SeparationAudioFormat,
             val historyInterleaved: FloatArray?,
             val historyFrameCount: Int,
+            val enqueuedNs: Long = 0L,
         ) : StreamCommand
 
         data class ProcessChunk(
@@ -134,6 +136,7 @@ internal class SeparationWorkerPool(
             val interleavedInput: FloatArray,
             val frameCount: Int,
             val playbackSpeed: Float,
+            val enqueuedNs: Long = 0L,
         ) : StreamCommand
 
         data class DrainEos(
@@ -166,6 +169,9 @@ internal class SeparationWorkerPool(
         internal var configuredFormat: SeparationAudioFormat? = null
         internal var preparedGeneration: Long = UNPREPARED_GENERATION
         internal var preparedEngineGeneration: Long = 0L
+
+        // Worker-thread confined diagnostic counter; reset on every PrepareStream.
+        internal var diagProcessChunksLogged: Int = 0
 
         val isSessionReady: Boolean
             get() = !closed && wantsSession && sharedSessionState == SessionState.READY
@@ -391,6 +397,7 @@ internal class SeparationWorkerPool(
                         format = format,
                         historyInterleaved = historyInterleaved,
                         historyFrameCount = historyFrameCount,
+                        enqueuedNs = if (SeparationDiagnostics.enabled) System.nanoTime() else 0L,
                     ),
                 )
                 hasWork.signalAll()
@@ -422,6 +429,7 @@ internal class SeparationWorkerPool(
                         interleavedInput = interleavedInput,
                         frameCount = frameCount,
                         playbackSpeed = playbackSpeed,
+                        enqueuedNs = if (SeparationDiagnostics.enabled) System.nanoTime() else 0L,
                     ),
                 )
                 hasWork.signalAll()
@@ -868,6 +876,11 @@ internal class SeparationWorkerPool(
 
         closeAllStreamsAndSharedSession()
 
+        val diagStartNs = System.nanoTime()
+        if (SeparationDiagnostics.enabled) {
+            SeparationDiagnostics.event("WORKER_SESSION_START", "epoch=$epoch")
+        }
+        val inspectStartNs = System.nanoTime()
         val modelState = try {
             runBlocking { modelRepository.inspectLocalModel() }
         } catch (t: Throwable) {
@@ -878,6 +891,7 @@ internal class SeparationWorkerPool(
             )
             return
         }
+        val inspectDoneNs = System.nanoTime()
 
         val presentModel = modelState as? LocalModelState.Present
         if (presentModel == null) {
@@ -889,6 +903,7 @@ internal class SeparationWorkerPool(
             return
         }
 
+        val createStartNs = System.nanoTime()
         val sessionResult = try {
             runBlocking { runtimeProvider.createSession(presentModel.file, numThreads = numCpuThreads) }
         } catch (t: Throwable) {
@@ -933,6 +948,15 @@ internal class SeparationWorkerPool(
             return
         }
 
+        if (SeparationDiagnostics.enabled) {
+            val readyNs = System.nanoTime()
+            SeparationDiagnostics.event(
+                "WORKER_SESSION_READY",
+                "epoch=$epoch totalMs=${(readyNs - diagStartNs) / 1_000_000.0} " +
+                    "inspectMs=${(inspectDoneNs - inspectStartNs) / 1_000_000.0} " +
+                    "createSessionMs=${(readyNs - createStartNs) / 1_000_000.0}",
+            )
+        }
         for (stream in streamsToNotify) {
             stream.listener.onSessionReady()
         }
@@ -965,6 +989,16 @@ internal class SeparationWorkerPool(
         try {
             if (cmd.generation != stream.generationCounter.get() || stream.closed || !stream.wantsSession) return
             val sessionPool = activeSessionPool ?: return
+            val diagEnabled = SeparationDiagnostics.enabled
+            val diagStartNs = if (diagEnabled) System.nanoTime() else 0L
+            if (diagEnabled) {
+                SeparationDiagnostics.event(
+                    "WORKER_PREPARE_START",
+                    "gen=${cmd.generation} queueMs=${(diagStartNs - cmd.enqueuedNs) / 1_000_000.0} " +
+                        "historyFrames=${cmd.historyFrameCount} format=${cmd.format.sampleRateHz}Hz/${cmd.format.channelCount}ch",
+                )
+            }
+            stream.diagProcessChunksLogged = 0
 
             if (stream.configuredFormat != cmd.format || stream.activeEngine == null) {
                 stream.overloadTracker.reset()
@@ -1021,6 +1055,14 @@ internal class SeparationWorkerPool(
             }
             stream.preparedGeneration = cmd.generation
             stream.preparedEngineGeneration = engine.currentGeneration()
+            if (diagEnabled) {
+                val doneNs = System.nanoTime()
+                SeparationDiagnostics.event(
+                    "WORKER_PREPARE_DONE",
+                    "gen=${cmd.generation} totalMs=${(doneNs - diagStartNs) / 1_000_000.0} " +
+                        "format=${cmd.format.sampleRateHz}Hz/${cmd.format.channelCount}ch",
+                )
+            }
         } catch (t: Throwable) {
             handleUnexpectedRuntimeFault(t)
         } finally {
@@ -1040,7 +1082,17 @@ internal class SeparationWorkerPool(
             val engine = stream.activeEngine ?: return
             if (stream.configuredFormat == null) return
 
-            engine.process(
+            val logChunk = SeparationDiagnostics.enabled && stream.diagProcessChunksLogged < 4
+            val diagStartNs = if (logChunk) System.nanoTime() else 0L
+            val chunkIndex = if (logChunk) ++stream.diagProcessChunksLogged else 0
+            if (logChunk) {
+                SeparationDiagnostics.event(
+                    "WORKER_CHUNK_START",
+                    "gen=${cmd.generation} #$chunkIndex queueMs=${(diagStartNs - cmd.enqueuedNs) / 1_000_000.0} " +
+                        "frames=${cmd.frameCount}",
+                )
+            }
+            val completed = engine.process(
                 interleavedInput = cmd.interleavedInput,
                 frameCount = cmd.frameCount,
                 inputOffsetFrames = 0,
@@ -1051,6 +1103,15 @@ internal class SeparationWorkerPool(
                     emitStemsToRing(stream, cmd.generation, vocal, accomp, outFrames)
                 },
             )
+            if (logChunk) {
+                val doneNs = System.nanoTime()
+                SeparationDiagnostics.event(
+                    "WORKER_CHUNK_DONE",
+                    "gen=${cmd.generation} #$chunkIndex completed=$completed " +
+                        "workerMs=${(doneNs - diagStartNs) / 1_000_000.0} " +
+                        "wetReady=${stream.wetStemRingBuffer.wetReadyCursor(cmd.generation)}",
+                )
+            }
         } catch (t: Throwable) {
             handleUnexpectedRuntimeFault(t)
         } finally {

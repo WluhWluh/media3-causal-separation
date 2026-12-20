@@ -41,6 +41,24 @@ interface SeparationPlaybackBinding : AutoCloseable {
     fun attachPlayer(player: Player)
 
     /**
+     * Arms a one-shot hidden pre-roll for a manual seek to [targetPositionMs] and returns the raw
+     * player position in milliseconds that the host must pass to ExoPlayer, or `null` when the
+     * host should issue an ordinary seek.
+     *
+     * Why the raw position is returned to the host: UI/MediaSession must keep showing the logical
+     * target while the main decoder is asked to decode the preceding pre-roll lead of real PCM. The
+     * sink consumes that lead as model pre-roll and discards it before playback output, so the
+     * host only needs to seek low and mask the logical position/events until the sink catches up.
+     */
+    fun prepareHiddenSeekPreroll(targetPositionMs: Long, trackKey: String? = null): Long? = null
+
+    /** Cancels an armed hidden pre-roll that has not reached the audio sink yet. */
+    fun cancelHiddenSeekPreroll() {}
+
+    /** Whether the host should keep masking the raw player position until target output starts. */
+    fun isHiddenSeekPrerollDisplayActive(): Boolean = false
+
+    /**
      * Marks this binding as the coordinator's primary (foreground) binding for UI state, session
      * phase, unsupported-track notices, and primary overload handling.
      */

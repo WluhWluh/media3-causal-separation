@@ -9,6 +9,7 @@ import io.github.wluhwluh.separation.core.model.StemMixGains
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -874,5 +875,45 @@ class PlaybackSeparationPrimitivesTest {
         val outA = FloatArray(50 * 2)
         assertEquals(50, ring.readStems(1L, 0L, 50, outV, outA, advanceReadCursor = true))
         assertEquals(90, ring.freeFrames(1L))
+    }
+
+    @Test
+    fun hiddenSeekPrerollControllerAdaptsOffsetPerTrackAndManagesTokens() {
+        val controller = HiddenSeekPrerollController()
+
+        assertNull("Targets inside the model pre-roll window must not arm", controller.arm(313L, "trackA"))
+        assertFalse(controller.isDisplayActive())
+
+        val first = controller.arm(10_000L, "trackA")
+        assertNotNull(first)
+        assertEquals(9_480L, first!!.rawSeekTargetMs)
+        assertEquals(10_000_000L, first.targetPositionUs)
+        assertTrue(controller.isDisplayActive())
+        assertEquals(first, controller.takeForFlush())
+        assertTrue(controller.isPending(first.token))
+
+        // 4608 frames @ 44.1 kHz => 104.49 ms observed codec frame; adaptive offset = ceil(313.333 + 104.49 + 8) = 426 ms.
+        controller.noteObservedFrameDuration("trackA", 104_490L)
+        val second = controller.arm(10_000L, "trackA")
+        assertNotNull(second)
+        assertEquals(9_574L, second!!.rawSeekTargetMs)
+        assertTrue(second.token > first.token)
+
+        controller.finish(first.token)
+        assertFalse(controller.isPending(first.token))
+        assertTrue(controller.isPending(second.token))
+        controller.markDisplayCompleted(second.token)
+        assertFalse(controller.isDisplayActive())
+
+        // Unknown tracks keep the conservative 520 ms offset; near-start targets clamp at zero.
+        val unknown = controller.arm(1_000L, "trackB")
+        assertEquals(480L, unknown!!.rawSeekTargetMs)
+        val nearStart = controller.arm(400L, null)
+        assertEquals(0L, nearStart!!.rawSeekTargetMs)
+
+        controller.cancel()
+        assertFalse(controller.isPending(unknown.token))
+        assertFalse(controller.isPending(nearStart.token))
+        assertFalse(controller.isDisplayActive())
     }
 }

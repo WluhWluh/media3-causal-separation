@@ -12,6 +12,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.trackselection.TrackSelector
+import io.github.wluhwluh.separation.core.diagnostics.SeparationDiagnostics
 import io.github.wluhwluh.separation.core.model.EngineFormatFailureReason
 import io.github.wluhwluh.separation.core.model.SessionCreationFailureReason
 import io.github.wluhwluh.separation.core.model.SourceSeparationMixCurve
@@ -191,6 +192,7 @@ class PlaybackSeparationCoordinator internal constructor(
         val id: Long,
     ) {
         val pausedRefillEligible = AtomicBoolean(false)
+        val hiddenSeekPreroll = HiddenSeekPrerollController()
 
         @Volatile
         var trackBridge: SeparationTrackBridge? = null
@@ -241,6 +243,18 @@ class PlaybackSeparationCoordinator internal constructor(
 
         override fun attachPlayer(player: Player) =
             attachPlayerForBinding(managed = managed, player = player)
+
+        override fun prepareHiddenSeekPreroll(targetPositionMs: Long, trackKey: String?): Long? =
+            prepareHiddenSeekPrerollForBinding(
+                managed = managed,
+                targetPositionMs = targetPositionMs,
+                trackKey = trackKey,
+            )
+
+        override fun cancelHiddenSeekPreroll() = managed.hiddenSeekPreroll.cancel()
+
+        override fun isHiddenSeekPrerollDisplayActive(): Boolean =
+            managed.hiddenSeekPreroll.isDisplayActive()
 
         override fun markAsPrimary() = markBindingAsPrimary(managed.id)
 
@@ -665,6 +679,7 @@ class PlaybackSeparationCoordinator internal constructor(
             wetStemRingBuffer = wetRing,
             overloadTracker = overloadTracker,
             calibrator = calibrator,
+            hiddenSeekPrerollController = managed.hiddenSeekPreroll,
             callbacks = object : SeparationSinkCallbacks {
                 override fun onSessionPhaseChanged(
                     phase: SeparationSessionPhase,
@@ -830,6 +845,31 @@ class PlaybackSeparationCoordinator internal constructor(
         return sink
     }
 
+    private fun prepareHiddenSeekPrerollForBinding(
+        managed: ManagedBinding,
+        targetPositionMs: Long,
+        trackKey: String?,
+    ): Long? {
+        val sink = synchronized(stateLock) {
+            if (managed.closed || bindings[managed.id] !== managed) return null
+            managed.audioSink
+        } ?: return null
+        if (!sink.canArmHiddenSeekPreroll()) {
+            managed.hiddenSeekPreroll.cancel()
+            return null
+        }
+        val request = managed.hiddenSeekPreroll.arm(targetPositionMs, trackKey) ?: return null
+        if (SeparationDiagnostics.enabled) {
+            SeparationDiagnostics.event(
+                "HIDDEN_ARM",
+                "binding=#${managed.id} targetMs=$targetPositionMs rawSeekMs=${request.rawSeekTargetMs} " +
+                    "rawLeadMs=${targetPositionMs - request.rawSeekTargetMs} " +
+                    "state=${sink.currentState}",
+            )
+        }
+        return request.rawSeekTargetMs
+    }
+
     private fun attachPlayerForBinding(managed: ManagedBinding, player: Player) {
         val listener = object : Player.Listener {
             override fun onEvents(player: Player, events: Player.Events) {
@@ -911,6 +951,7 @@ class PlaybackSeparationCoordinator internal constructor(
             if (expectedSink != null && existing.audioSink !== expectedSink) return
             bindings.remove(bindingId)
             existing.closed = true
+            existing.hiddenSeekPreroll.cancel()
             existing.isPlaying = false
             streamToStop = existing.streamHandle
             existing.streamHandle = null

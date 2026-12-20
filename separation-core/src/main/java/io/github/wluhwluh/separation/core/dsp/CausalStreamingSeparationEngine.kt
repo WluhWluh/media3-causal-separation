@@ -1,5 +1,6 @@
 package io.github.wluhwluh.separation.core.dsp
 
+import io.github.wluhwluh.separation.core.diagnostics.SeparationDiagnostics
 import io.github.wluhwluh.separation.core.model.BlockProcessMetrics
 import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
 import io.github.wluhwluh.separation.core.model.SeparationAudioFormat
@@ -491,6 +492,10 @@ class CausalStreamingSeparationEngine(
     private var warmup44kRemaining: Int = WOLA_DELAY_SAMPLES
     private var totalReal44kFrames: Long = 0L
     private var totalEmitted44kFrames: Long = 0L
+
+    // Debug-only counter reset on every engine reset/reconfigure so the first post-seek block
+    // is always logged in full.
+    private var diagBlockIndex: Long = 0L
     private var dirtyAfterCancel: Boolean = false
     private var eosDrained: Boolean = false
     private var closed: Boolean = false
@@ -1099,6 +1104,7 @@ class CausalStreamingSeparationEngine(
         totalOutputFrames = 0L
         totalReal44kFrames = 0L
         totalEmitted44kFrames = 0L
+        diagBlockIndex = 0L
         dirtyAfterCancel = false
         eosDrained = false
     }
@@ -1168,6 +1174,8 @@ class CausalStreamingSeparationEngine(
         val native = nativeDsp
 
         val startNs = nanoTimeProvider()
+        val diagEnabled = SeparationDiagnostics.enabled
+        var diagDspNs = 0L
         var nonFiniteRecovered = false
 
         for (p in 0 until pairCount) {
@@ -1191,12 +1199,14 @@ class CausalStreamingSeparationEngine(
                     pairMixDirect.putFrom(pairMixScratch, 0, BLOCK_SAMPLES shl 1)
                 }
 
+                val dspStartNs = if (diagEnabled) nanoTimeProvider() else 0L
                 val recovered = native.processPairBlock44kDirect(
                     pairIndex = p,
                     stereoInDirect = pairMixDirect.requireByteBuffer(),
                     vocalOutDirect = pairVocalDirect.requireByteBuffer(),
                     accompOutDirect = pairAccompDirect.requireByteBuffer(),
                 )
+                if (diagEnabled) diagDspNs += nanoTimeProvider() - dspStartNs
                 if (recovered) nonFiniteRecovered = true
 
                 if (emitFrames > 0) {
@@ -1220,6 +1230,7 @@ class CausalStreamingSeparationEngine(
                     spec = spec,
                     dstStereo = pairMixScratch,
                 )
+                val jvmDspStartNs = if (diagEnabled) nanoTimeProvider() else 0L
                 val recovered = slotPool[p].processBlock(
                     pairIndex = p,
                     sanitizedMixStereo = pairMixScratch,
@@ -1232,6 +1243,7 @@ class CausalStreamingSeparationEngine(
                     vocalOutStereo = pairVocalScratch,
                     delayedMixOutStereo = pairDelayedMixScratch,
                 )
+                if (diagEnabled) diagDspNs += nanoTimeProvider() - jvmDspStartNs
                 if (recovered) nonFiniteRecovered = true
 
                 if (emitFrames > 0) {
@@ -1267,10 +1279,26 @@ class CausalStreamingSeparationEngine(
         warmup44kRemaining -= discard
         reportBlockMetrics(startNs, playbackSpeed, pairCount, nonFiniteRecovered, onMetrics)
 
+        val emitStartNs = if (diagEnabled) nanoTimeProvider() else 0L
         if (emitFrames > 0) {
             totalEmitted44kFrames += emitFrames
             totalOutputFrames += emitFrames
             onOutput.onStems(outVocalScratch, outAccompScratch, emitFrames)
+        }
+        if (diagEnabled) {
+            diagBlockIndex++
+            if (diagBlockIndex <= 4 || diagBlockIndex % 32L == 0L) {
+                val doneNs = nanoTimeProvider()
+                SeparationDiagnostics.event(
+                    "ENGINE_BLOCK",
+                    "seq=$diagBlockIndex path=direct${if (native != null) "Native" else "Jvm"} " +
+                        "pairs=$pairCount dspMs=${diagDspNs / 1_000_000.0} " +
+                        "preEmitMs=${(emitStartNs - startNs) / 1_000_000.0} " +
+                        "emitMs=${(doneNs - emitStartNs) / 1_000_000.0} " +
+                        "totalMs=${(doneNs - startNs) / 1_000_000.0} " +
+                        "discard=$discard emitFrames=$emitFrames warmupRemaining=$warmup44kRemaining",
+                )
+            }
         }
         return true
     }
@@ -1464,6 +1492,8 @@ class CausalStreamingSeparationEngine(
         val native = nativeDsp
 
         val startNs = nanoTimeProvider()
+        val diagEnabled = SeparationDiagnostics.enabled
+        var diagDspNs = 0L
         var nonFiniteRecovered = false
 
         for (p in 0 until pairCount) {
@@ -1490,12 +1520,14 @@ class CausalStreamingSeparationEngine(
                 }
 
                 // Pass accompOutDirect = null so C++ skips unused 44.1 kHz residual subtraction.
+                val dspStartNs = if (diagEnabled) nanoTimeProvider() else 0L
                 val recovered = native.processPairBlock44kDirect(
                     pairIndex = p,
                     stereoInDirect = pairMixDirect.requireByteBuffer(),
                     vocalOutDirect = pairVocalDirect.requireByteBuffer(),
                     accompOutDirect = null,
                 )
+                if (diagEnabled) diagDspNs += nanoTimeProvider() - dspStartNs
                 if (recovered) nonFiniteRecovered = true
 
                 if (emit44k > 0) {
@@ -1520,6 +1552,7 @@ class CausalStreamingSeparationEngine(
                     isMono = spec.isMono,
                     dstStereo = pairMixScratch,
                 )
+                val jvmDspStartNs = if (diagEnabled) nanoTimeProvider() else 0L
                 val recovered = slotPool[p].processBlock(
                     pairIndex = p,
                     sanitizedMixStereo = pairMixScratch,
@@ -1532,6 +1565,7 @@ class CausalStreamingSeparationEngine(
                     vocalOutStereo = pairVocalScratch,
                     delayedMixOutStereo = null,
                 )
+                if (diagEnabled) diagDspNs += nanoTimeProvider() - jvmDspStartNs
                 if (recovered) nonFiniteRecovered = true
 
                 if (emit44k > 0) {
@@ -1552,6 +1586,7 @@ class CausalStreamingSeparationEngine(
         }
 
         warmup44kRemaining -= discard
+        val upStartNs = if (diagEnabled) nanoTimeProvider() else 0L
         var emittedSrc = 0
         if (emit44k > 0) {
             totalEmitted44kFrames += emit44k
@@ -1576,6 +1611,20 @@ class CausalStreamingSeparationEngine(
         if (emittedSrc > 0) {
             totalOutputFrames += emittedSrc
             onOutput.onStems(outVocalScratch, outAccompScratch, emittedSrc)
+        }
+        if (diagEnabled) {
+            diagBlockIndex++
+            if (diagBlockIndex <= 4 || diagBlockIndex % 32L == 0L) {
+                val doneNs = nanoTimeProvider()
+                SeparationDiagnostics.event(
+                    "ENGINE_BLOCK",
+                    "seq=$diagBlockIndex path=resampled${if (native != null) "Native" else "Jvm"} " +
+                        "pairs=$pairCount dspMs=${diagDspNs / 1_000_000.0} " +
+                        "upAndEmitMs=${(doneNs - upStartNs) / 1_000_000.0} " +
+                        "totalMs=${(doneNs - startNs) / 1_000_000.0} " +
+                        "discard=$discard emitFrames=$emittedSrc warmupRemaining=$warmup44kRemaining",
+                )
+            }
         }
         return true
     }

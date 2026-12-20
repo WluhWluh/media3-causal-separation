@@ -1,5 +1,7 @@
 package io.github.wluhwluh.separation.media3.playback
 
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -12,6 +14,7 @@ import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import io.github.wluhwluh.separation.core.dsp.AudioFormatGate
 import io.github.wluhwluh.separation.core.dsp.AudioFormatValidationResult
 import io.github.wluhwluh.separation.core.dsp.PcmFloatConverter
+import io.github.wluhwluh.separation.core.diagnostics.SeparationDiagnostics
 import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
 import io.github.wluhwluh.separation.core.model.EngineFormatFailureReason
 import io.github.wluhwluh.separation.core.model.PcmEncoding
@@ -67,6 +70,7 @@ internal class SourceSeparationAudioSink(
     private val wetStemRingBuffer: WetStemRingBuffer,
     private val overloadTracker: SeparationOverloadTracker,
     private val calibrator: DownstreamLatencyCalibrator = DownstreamLatencyCalibrator(),
+    private val hiddenSeekPrerollController: HiddenSeekPrerollController = HiddenSeekPrerollController(),
     private val callbacks: SeparationSinkCallbacks = object : SeparationSinkCallbacks {},
     private val isPausedRefillEligible: () -> Boolean = { false },
     private val isOverloadAutoDisableSuppressed: () -> Boolean = { false },
@@ -83,6 +87,7 @@ internal class SourceSeparationAudioSink(
         BYPASS_UNSUPPORTED,
         PREFILL_WET,
         ABSORB_LEAD,
+        HIDDEN_PREROLL,
         PRIME_DRY,
         RUN_WET,
         GRACE_UNITY,
@@ -174,6 +179,30 @@ internal class SourceSeparationAudioSink(
     @Volatile
     private var workerEosCompletedGeneration: Long = -1L
 
+    // Debug-only post-seek trace state; reset whenever a new generation/ring set is prepared.
+    private var diagFirstPcmLogged = false
+    private var diagChunkSubmitsLogged = 0
+    private var diagOutputChunksLogged = 0
+    private var diagDryFramesSinceReset = 0L
+    private var diagWetCaughtUpLogged = false
+
+    // One-shot manual-seek hidden pre-roll state (audio-thread owned; populated from the armed token).
+    private var pendingHiddenPreroll: HiddenSeekPrerollController.Request? = null
+    private var hiddenPrerollToken: Long = 0L
+    private var hiddenRawDropToken: Long = 0L
+    private var hiddenPrerollLeadFrames: Long = 0L
+    private var hiddenPrerollTargetPtsUs: Long = DownstreamLatencyCalibrator.TIME_UNSET
+    private var hiddenPrerollStartMs: Long = TIME_UNSET_MS
+    private var hiddenPrerollTargetInputMs: Long = TIME_UNSET_MS
+    private var hiddenPrerollDeferredDrainTarget: DrainTarget? = null
+    private var hiddenPumpHandler: Handler? = null
+    private var hiddenPumpRunnable: Runnable? = null
+    private var hiddenPumpToken: Long = 0L
+    private var hiddenRawDropFramesRemaining: Long = 0L
+    private var hiddenRawDropTotalFrames: Long = 0L
+    private var hiddenRawDropFrameSizeBytes: Int = 0
+    private var hiddenRawDropTargetPtsUs: Long = DownstreamLatencyCalibrator.TIME_UNSET
+
     @Volatile
     var currentState: SinkState = SinkState.BYPASS
         private set
@@ -194,7 +223,10 @@ internal class SourceSeparationAudioSink(
     // Audio-thread playback & state-machine state (fields read across threads are @Volatile).
     @Volatile
     private var activeEval: FormatEvaluation? = null
+    @Volatile
     private var latestOutputStreamOffsetUs: Long? = null
+    private var verifiedOutputStreamOffsetUs: Long? = null
+    private var offsetCandidateAwaitingPcm: Boolean = false
     @Volatile
     private var isPlaying: Boolean = false
     private var playbackSpeed: Float = 1.0f
@@ -226,6 +258,7 @@ internal class SourceSeparationAudioSink(
 
     // Preserved across inner.handleBuffer() == false retries for reference-identity compliance.
     private var bypassInnerPendingBuffer: ByteBuffer? = null
+    private var bypassInnerPendingPtsUs: Long = 0L
     private var innerPendingBuffer: ByteBuffer? = null
     private var innerPendingPtsUs: Long = 0L
     private var innerPendingFrameCount: Int = 0
@@ -279,10 +312,42 @@ internal class SourceSeparationAudioSink(
     // -------------------------------------------------------------------------
 
     /**
+     * Returns whether the next manual seek may arm hidden pre-roll without risking an unbypassable
+     * timeline offset. Cross-thread safe: reads only volatile sink state while the host is about to
+     * issue the raw player seek on its application thread.
+     */
+    internal fun canArmHiddenSeekPreroll(): Boolean {
+        val eval = activeEval ?: return false
+        if (!desiredEnabled || !eval.isSupported || eval.separationFormat == null) return false
+        val streamOffsetUs = latestOutputStreamOffsetUs
+        if (streamOffsetUs == null || streamOffsetUs == C.TIME_UNSET) return false
+        return when (currentState) {
+            SinkState.PREFILL_WET,
+            SinkState.ABSORB_LEAD,
+            SinkState.HIDDEN_PREROLL,
+            SinkState.PRIME_DRY,
+            SinkState.RUN_WET,
+            SinkState.GRACE_UNITY,
+            -> true
+
+            SinkState.BYPASS,
+            SinkState.BYPASS_UNSUPPORTED,
+            SinkState.DRAIN_TO_BYPASS,
+            -> false
+        }
+    }
+
+    /**
      * Enables or manually disables separation with the user's persisted [blend].
      * Manual disable enters the unity-gain grace period unless currently in `BYPASS_UNSUPPORTED`.
      */
     fun setSeparationEnabled(enabled: Boolean, blend: Float) {
+        if (SeparationDiagnostics.enabled) {
+            SeparationDiagnostics.event(
+                "CONTROL",
+                "enabled=$enabled blend=$blend state=$currentState sessionReady=${workerExecutor.isSessionReady}",
+            )
+        }
         val gains = SourceSeparationMixCurve.gainsForBlend(blend)
         userTargetGains = gains
         if (enabled) {
@@ -411,8 +476,20 @@ internal class SourceSeparationAudioSink(
 
     /** Invoked when background session initialization finishes. */
     fun onWorkerSessionReady() {
+        if (SeparationDiagnostics.enabled) {
+            SeparationDiagnostics.event(
+                "SESSION_READY",
+                "state=$currentState desired=$desiredEnabled gen=$activeGeneration " +
+                    "prepared=$enginePreparedForGeneration",
+            )
+        }
         sessionReadyVersion.incrementAndGet()
         if (!desiredEnabled) return
+        if (currentState == SinkState.HIDDEN_PREROLL && hiddenPrerollToken != 0L) {
+            // A cold/slow session may outlive the initial bounded polling window; restart the
+            // pump now that worker output can actually become available.
+            startHiddenPrerollPumpPolling(hiddenPrerollToken)
+        }
         if (pausedRefillPendingOnSessionReady.compareAndSet(true, false) &&
             shouldTriggerPausedZeroOffsetRefillNow()
         ) {
@@ -518,7 +595,19 @@ internal class SourceSeparationAudioSink(
     }
 
     override fun setOutputStreamOffsetUs(outputStreamOffsetUs: Long) {
+        val previousLatest = latestOutputStreamOffsetUs
         latestOutputStreamOffsetUs = outputStreamOffsetUs
+        if (verifiedOutputStreamOffsetUs == null) {
+            verifiedOutputStreamOffsetUs = outputStreamOffsetUs
+            offsetCandidateAwaitingPcm = false
+        } else if (previousLatest != outputStreamOffsetUs) {
+            // Why defer verification: ExoPlayer advances outputStreamOffsetUs when crossing to a
+            // gapless playlist period, but this pipeline's decoder can keep emitting PCM timestamps
+            // in the previous offset domain. Adopt the new offset only if the next PCM timestamp is
+            // consistent with it; otherwise hidden seek would compute a targetPtsUs hundreds of
+            // seconds off and drop raw PCM forever.
+            offsetCandidateAwaitingPcm = true
+        }
         val pendingCross = pendingCrossFormatTransition
         if (pendingCross != null) {
             pendingCrossFormatTransition = pendingCross.copy(outputStreamOffsetUs = outputStreamOffsetUs)
@@ -637,6 +726,7 @@ internal class SourceSeparationAudioSink(
 
             // Path C: cross-format or support-status change -> drain old track before reconfiguring.
             else -> {
+                cancelPendingHiddenPreroll()
                 val boundary = dryRing.totalWrittenFrames
                 boundaryQueue.removeAll {
                     it is BoundaryEvent.OutputStreamOffset && it.boundaryFrame == boundary
@@ -661,6 +751,12 @@ internal class SourceSeparationAudioSink(
                 gainMixer.snapToGains(userTargetGains)
                 transitionState(SinkState.RUN_WET)
             }
+        }
+        if (playbackStateChanged && currentState == SinkState.HIDDEN_PREROLL && hiddenPrerollToken != 0L) {
+            // Paused wall time must not consume the hidden prefill budget; resume counts playing
+            // time from a fresh target-input stamp and restarts the bounded pump polling window.
+            hiddenPrerollTargetInputMs = TIME_UNSET_MS
+            startHiddenPrerollPumpPolling(hiddenPrerollToken)
         }
         var flushedInnerInRemix = false
         if (pendingPausedInnerRemix.getAndSet(false)) {
@@ -721,6 +817,11 @@ internal class SourceSeparationAudioSink(
             super.handleDiscontinuity()
             return
         }
+        if (currentState == SinkState.HIDDEN_PREROLL) {
+            // The hidden seek already fixed its logical target anchor; a codec discontinuity
+            // during pre-roll must not re-anchor subsequent input to the raw lead-in PTS.
+            return
+        }
         if (!remixActive && dryRing.bufferedLeadFrames == 0 && innerPendingBuffer == null) {
             lastDispatchedBoundaryFrame = maxOf(lastDispatchedBoundaryFrame, dryRing.writeCursorFrames)
             outputAnchorPtsUs = DownstreamLatencyCalibrator.TIME_UNSET
@@ -738,8 +839,11 @@ internal class SourceSeparationAudioSink(
         encodedAccessUnitCount: Int,
     ): Boolean {
         lastHandleBufferWallMs = clockMs()
+        if (buffer.hasRemaining() && presentationTimeUs != C.TIME_UNSET) {
+            observeOutputStreamOffsetForPcm(presentationTimeUs)
+        }
         if (bypassInnerPendingBuffer != null) {
-            val accepted = super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+            val accepted = super.handleBuffer(buffer, bypassInnerPendingPtsUs, encodedAccessUnitCount)
             if (accepted) {
                 bypassInnerPendingBuffer = null
                 hasBufferedDryInInner = true
@@ -760,21 +864,28 @@ internal class SourceSeparationAudioSink(
             }
         }
 
+        // Claim the armed manual-seek token on the first non-empty post-flush buffer, validate that
+        // the decoder really started ahead of the logical target, and drop raw pre-roll even when
+        // separation is bypassing so timeline alignment can never depend on the model running.
+        val effectivePtsUs = consumeHiddenPrerollForIncomingBuffer(buffer, presentationTimeUs) ?: return true
+
         if (currentState == SinkState.BYPASS || currentState == SinkState.BYPASS_UNSUPPORTED) {
-            val accepted = super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+            val accepted = super.handleBuffer(buffer, effectivePtsUs, encodedAccessUnitCount)
             if (accepted) {
                 hasBufferedDryInInner = true
                 writtenFramesSinceReset++
             } else {
                 bypassInnerPendingBuffer = buffer
+                bypassInnerPendingPtsUs = effectivePtsUs
             }
             return accepted
         }
 
         val format = activeEval?.separationFormat ?: run {
-            val accepted = super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+            val accepted = super.handleBuffer(buffer, effectivePtsUs, encodedAccessUnitCount)
             if (!accepted) {
                 bypassInnerPendingBuffer = buffer
+                bypassInnerPendingPtsUs = effectivePtsUs
             }
             return accepted
         }
@@ -783,12 +894,12 @@ internal class SourceSeparationAudioSink(
         if (buffer.hasRemaining()) {
             val disc = pendingDiscontinuityForNextInput
             if (disc != null) {
-                disc.newAnchorPtsUs = presentationTimeUs
+                disc.newAnchorPtsUs = effectivePtsUs
                 pendingDiscontinuityForNextInput = null
             }
             if (outputAnchorPtsUs == DownstreamLatencyCalibrator.TIME_UNSET) {
                 outputAnchorFrame = dryRing.totalWrittenFrames
-                outputAnchorPtsUs = presentationTimeUs
+                outputAnchorPtsUs = effectivePtsUs
             }
             // Network TTFB guard: start the 60 ms prefill budget only when first non-empty PCM arrives.
             if (currentState == SinkState.PREFILL_WET &&
@@ -803,12 +914,13 @@ internal class SourceSeparationAudioSink(
         pumpDownstream(format)
 
         if (currentState == SinkState.BYPASS || currentState == SinkState.BYPASS_UNSUPPORTED) {
-            val accepted = super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+            val accepted = super.handleBuffer(buffer, effectivePtsUs, encodedAccessUnitCount)
             if (accepted) {
                 hasBufferedDryInInner = true
                 writtenFramesSinceReset++
             } else {
                 bypassInnerPendingBuffer = buffer
+                bypassInnerPendingPtsUs = effectivePtsUs
             }
             return accepted
         }
@@ -818,9 +930,27 @@ internal class SourceSeparationAudioSink(
 
         // Absorb incoming PCM into dryRing (all-or-nothing when buffer fits lead capacity).
         val incomingFrames = PcmFloatConverter.availableFrames(buffer, format)
+        if (SeparationDiagnostics.enabled && !diagFirstPcmLogged && incomingFrames > 0) {
+            diagFirstPcmLogged = true
+            SeparationDiagnostics.event(
+                "FIRST_PCM",
+                "state=$currentState frames=$incomingFrames ptsUs=$effectivePtsUs " +
+                    "rawPtsUs=$presentationTimeUs streamOffsetUs=${latestOutputStreamOffsetUs ?: 0L} " +
+                    "buffered=${dryRing.bufferedLeadFrames} sessionReady=${workerExecutor.isSessionReady} " +
+                    "enginePrepared=$enginePreparedForGeneration gen=$activeGeneration",
+            )
+        }
         var consumedAll = !buffer.hasRemaining()
         if (incomingFrames > 0) {
-            val canAbsorb = if (incomingFrames <= dryRing.leadCapacityFrames) {
+            // Why partial consumption while hidden: reaching wetAtTarget can require six engine
+            // blocks (e.g. 24,576 frames @44.1 kHz) while codec buffers arrive in larger quanta
+            // (FLAC 4,608 frames). All-or-nothing absorption would reject the 6th buffer when only
+            // ~3,420 frames of lead space remain, starving the worker until the prefill timeout
+            // falls back to audible dry PCM. Partial append fills the ring to capacity and lets
+            // ExoPlayer retry the remainder once pumpDownstream advances the write cursor.
+            val canAbsorb = if (currentState == SinkState.HIDDEN_PREROLL) {
+                dryRing.availableAppendFrames > 0
+            } else if (incomingFrames <= dryRing.leadCapacityFrames) {
                 dryRing.availableAppendFrames >= incomingFrames
             } else {
                 dryRing.availableAppendFrames > 0
@@ -894,6 +1024,15 @@ internal class SourceSeparationAudioSink(
     }
 
     override fun hasPendingData(): Boolean {
+        if (currentState == SinkState.HIDDEN_PREROLL) {
+            // Why true: DecoderAudioRenderer.isReady() is defined as audioSink.hasPendingData().
+            // Returning false keeps ExoPlayer stuck in BUFFERING so it stops feeding beyond the
+            // paused-prefetch quantum (~400 ms) before hiddenPrerollLeadFrames (~500 ms) is reached,
+            // which stalls playback forever. dryRing really does hold pending pre-roll audio; the
+            // raw clock still lags at rawSeekTarget until target-aligned PCM is written, and the
+            // host wrapper masks that lag from UI/MediaSession.
+            return true
+        }
         if (currentState == SinkState.PREFILL_WET) {
             // Keep ExoPlayer in fast ~10 ms STATE_BUFFERING polling until paused wet refill fills
             // target duration (avoids Media3's 1000 ms paused sleep trap) or first wet block writes.
@@ -922,6 +1061,7 @@ internal class SourceSeparationAudioSink(
 
             SinkState.PREFILL_WET,
             SinkState.ABSORB_LEAD,
+            SinkState.HIDDEN_PREROLL,
             SinkState.PRIME_DRY,
             SinkState.DRAIN_TO_BYPASS,
             -> calibrator.effectiveAudioTrackBufferSizeUs(
@@ -944,15 +1084,57 @@ internal class SourceSeparationAudioSink(
 
     override fun flush() {
         bypassInnerPendingBuffer = null
+        bypassInnerPendingPtsUs = 0L
         applyPendingControlCommands(inHandleBuffer = false)
         super.flush()
+        val previousPendingHidden = pendingHiddenPreroll
+        pendingHiddenPreroll = null
         clearStreamPipelineState(preservePausedRefill = pausedRefillActive)
+        // Why claim after clearing pipeline state: Media3 flushes the renderer/sink and may also
+        // reset renderer seek state in either order relative to the host seek. The token is only
+        // consumed on the first non-empty buffer after this flush, where decoded PTS validates
+        // that the raw seek produced enough hidden lead. Preserve an unstarted token
+        // across a redundant flush (e.g. Media3 double reset) unless the host canceled/re-armed it.
+        val latestPendingHidden = hiddenSeekPrerollController.takeForFlush()
+        pendingHiddenPreroll = when {
+            latestPendingHidden != null -> {
+                if (previousPendingHidden != null &&
+                    previousPendingHidden.token != latestPendingHidden.token
+                ) {
+                    hiddenSeekPrerollController.finish(previousPendingHidden.token)
+                }
+                latestPendingHidden
+            }
+            previousPendingHidden != null &&
+                hiddenSeekPrerollController.isPending(previousPendingHidden.token) -> previousPendingHidden
+            else -> null
+        }
+        pendingHiddenPreroll?.let { request ->
+            if (SeparationDiagnostics.enabled) {
+                SeparationDiagnostics.event(
+                    "HIDDEN_FLUSH",
+                    "token=${request.token} targetUs=${request.targetPositionUs} " +
+                        "rawSeekMs=${request.rawSeekTargetMs} state=$currentState " +
+                        "desired=$desiredEnabled",
+                )
+            }
+        }
         calibrator.onStreamReset()
 
         // If a cross-format transition was waiting for old audio to drain, apply it cleanly now.
+        if (SeparationDiagnostics.enabled) {
+            SeparationDiagnostics.event(
+                "FLUSH",
+                "state=$currentState desired=$desiredEnabled gen=$activeGeneration " +
+                    "written=$writtenFramesSinceReset buffered=${dryRing.bufferedLeadFrames} " +
+                    "sessionReady=${workerExecutor.isSessionReady}",
+            )
+        }
+
         val pending = pendingCrossFormatTransition
         if (pending != null) {
             pendingCrossFormatTransition = null
+            cancelPendingHiddenPreroll()
             pending.outputStreamOffsetUs?.let { super.setOutputStreamOffsetUs(it) }
             super.configure(pending.evaluation.audioSinkConfig)
             calibrator.onFormatChanged()
@@ -1016,7 +1198,10 @@ internal class SourceSeparationAudioSink(
         pendingCrossFormatTransition = null
         activeEval = null
         latestOutputStreamOffsetUs = null
+        verifiedOutputStreamOffsetUs = null
+        offsetCandidateAwaitingPcm = false
         currentUnsupportedReason = null
+        cancelPendingHiddenPreroll()
         clearStreamPipelineState(preservePausedRefill = false)
         workerExecutor.releaseStreamSlots()
         calibrator.onFormatChanged()
@@ -1038,7 +1223,10 @@ internal class SourceSeparationAudioSink(
         pendingCrossFormatTransition = null
         activeEval = null
         latestOutputStreamOffsetUs = null
+        verifiedOutputStreamOffsetUs = null
+        offsetCandidateAwaitingPcm = false
         currentUnsupportedReason = null
+        cancelPendingHiddenPreroll()
         clearStreamPipelineState(preservePausedRefill = false)
         calibrator.resetSession()
         workerExecutor.shutdownBlocking()
@@ -1075,6 +1263,13 @@ internal class SourceSeparationAudioSink(
                 }
                 currentUnsupportedReason = null
                 when (currentState) {
+                    SinkState.HIDDEN_PREROLL -> {
+                        // Stay in hidden pre-roll; the real target boundary still decides when the
+                        // first target buffer may be emitted.
+                        gainMixer.setTargetGains(userTargetGains)
+                        publishPhase()
+                    }
+
                     SinkState.GRACE_UNITY -> {
                         // Re-enabled within the 15-second grace period: instant gain restore!
                         gainMixer.setTargetGains(userTargetGains)
@@ -1148,6 +1343,13 @@ internal class SourceSeparationAudioSink(
                         transitionState(SinkState.GRACE_UNITY)
                     }
 
+                    SinkState.HIDDEN_PREROLL -> {
+                        // Keep discarding real pre-roll first; advanceStateTransitions() skips to
+                        // the target boundary and then starts the normal dry drain.
+                        gainMixer.setTargetGains(SourceSeparationMixCurve.UNITY_GAINS)
+                        hiddenPrerollDeferredDrainTarget = DrainTarget.BYPASS
+                    }
+
                     SinkState.GRACE_UNITY -> Unit
                     SinkState.DRAIN_TO_BYPASS -> Unit
                 }
@@ -1158,6 +1360,10 @@ internal class SourceSeparationAudioSink(
                 graceActive.set(false)
                 pausedRefillActive = false
                 currentUnsupportedReason = null
+                if (currentState == SinkState.HIDDEN_PREROLL) {
+                    hiddenPrerollDeferredDrainTarget = DrainTarget.BYPASS
+                    return
+                }
                 if (currentState == SinkState.BYPASS || currentState == SinkState.BYPASS_UNSUPPORTED) {
                     calibrator.resetSession()
                     transitionState(SinkState.BYPASS)
@@ -1170,6 +1376,11 @@ internal class SourceSeparationAudioSink(
                 graceActive.set(false)
                 pausedRefillActive = false
                 currentUnsupportedReason = null
+                if (currentState == SinkState.HIDDEN_PREROLL) {
+                    hiddenPrerollDeferredDrainTarget = DrainTarget.BYPASS
+                    workerExecutor.releaseSessionNow()
+                    return
+                }
                 if (currentState == SinkState.BYPASS || currentState == SinkState.BYPASS_UNSUPPORTED) {
                     calibrator.resetSession()
                     transitionState(SinkState.BYPASS)
@@ -1187,6 +1398,10 @@ internal class SourceSeparationAudioSink(
                         reason = cmd.unsupportedReason,
                         trigger = UnsupportedNoticeTrigger.TRACK_CHANGED_TO_UNSUPPORTED,
                     )
+                }
+                if (currentState == SinkState.HIDDEN_PREROLL) {
+                    hiddenPrerollDeferredDrainTarget = DrainTarget.BYPASS_UNSUPPORTED
+                    return
                 }
                 if (currentState == SinkState.BYPASS || currentState == SinkState.BYPASS_UNSUPPORTED) {
                     transitionState(SinkState.BYPASS_UNSUPPORTED)
@@ -1318,6 +1533,11 @@ internal class SourceSeparationAudioSink(
     }
 
     private fun prepareDryAndWetRingsForCurrentFormat(format: SeparationAudioFormat) {
+        diagFirstPcmLogged = false
+        diagChunkSubmitsLogged = 0
+        diagOutputChunksLogged = 0
+        diagDryFramesSinceReset = 0L
+        diagWetCaughtUpLogged = false
         dryRing.configure(
             format = format,
             replayTailFrames = DryHistoryRingBuffer.defaultReplayTailFrames(format.sampleRateHz),
@@ -1386,6 +1606,14 @@ internal class SourceSeparationAudioSink(
                 engineSubmittedCursor = anchorFrame
                 engineEosSubmitted = false
                 workerEosCompletedGeneration = -1L
+                if (SeparationDiagnostics.enabled) {
+                    SeparationDiagnostics.event(
+                        "PREPARE_SUBMIT",
+                        "gen=$gen anchorFrame=$anchorFrame historyFrames=$historyFrames " +
+                            "sr=${format.sampleRateHz} ch=${format.channelCount} " +
+                            "sessionReady=${workerExecutor.isSessionReady}",
+                    )
+                }
             }
         }
 
@@ -1401,6 +1629,14 @@ internal class SourceSeparationAudioSink(
             }
             if (workerExecutor.submitProcessChunk(activeGeneration, buf, chunkFrames, playbackSpeed)) {
                 engineSubmittedCursor += chunkFrames.toLong()
+                if (SeparationDiagnostics.enabled && diagChunkSubmitsLogged < 4) {
+                    diagChunkSubmitsLogged++
+                    SeparationDiagnostics.event(
+                        "CHUNK_SUBMIT",
+                        "gen=$activeGeneration #$diagChunkSubmitsLogged cursor=$engineSubmittedCursor " +
+                            "frames=$chunkFrames buffered=${dryRing.bufferedLeadFrames}",
+                    )
+                }
             } else {
                 break
             }
@@ -1468,6 +1704,86 @@ internal class SourceSeparationAudioSink(
                 }
             }
 
+            SinkState.HIDDEN_PREROLL -> {
+                val target = hiddenPrerollLeadFrames
+                if (target <= 0L) return
+                if (dryRing.totalWrittenFrames < target) {
+                    // Seeking at/past the stream end can leave fewer decoded frames than the
+                    // logical target. EOS means no further input can arrive, so finish at the
+                    // actual decoded boundary and forward EOS instead of waiting forever.
+                    if (eosRequested) {
+                        val deferredDrain = hiddenPrerollDeferredDrainTarget
+                        if (deferredDrain != null) {
+                            finishHiddenPrerollToTarget(
+                                format = format,
+                                nextState = null,
+                                reason = "eos_short",
+                            )
+                            beginDrainTo(deferredDrain)
+                        } else {
+                            finishHiddenPrerollToTarget(
+                                format = format,
+                                nextState = if (desiredEnabled) SinkState.PRIME_DRY else SinkState.GRACE_UNITY,
+                                reason = "eos_short",
+                            )
+                        }
+                    }
+                    return
+                }
+                if (hiddenPrerollTargetInputMs == TIME_UNSET_MS) {
+                    hiddenPrerollTargetInputMs = clockMs()
+                }
+                val wetAtTarget = if (enginePreparedForGeneration) {
+                    wetStemRingBuffer.availableFramesFrom(activeGeneration, target)
+                } else {
+                    0
+                }
+                val deferredDrain = hiddenPrerollDeferredDrainTarget
+                val isDrainingEos = eosRequested || pendingCrossFormatTransition != null
+                val waitedAfterTargetMs = clockMs() - hiddenPrerollTargetInputMs
+                // Why a larger hidden budget: unlike cold prefill (one block), hidden pre-roll may
+                // have to finish six queued blocks (~40-70 ms of worker time on device) before wet
+                // exists at leadFrames; the generic 60 ms budget otherwise races and falls back to
+                // PRIME_DRY, leaking an audible dry segment right after every seek.
+                val hiddenPrefillMaxMs = maxOf(prefillMaxMs, HIDDEN_PREFILL_MAX_MS)
+                val prefillTimedOut = isPlaying && waitedAfterTargetMs >= hiddenPrefillMaxMs
+                val eosTimedOut = eosRequested && (clockMs() - eosStartMs) >= eosHardTimeoutMs
+                when {
+                    deferredDrain != null -> {
+                        finishHiddenPrerollToTarget(
+                            format = format,
+                            nextState = null,
+                            reason = "deferred_drain_${deferredDrain.name.lowercase()}",
+                        )
+                        beginDrainTo(deferredDrain)
+                    }
+
+                    wetAtTarget > 0 && desiredEnabled && activeEval?.isSupported == true -> {
+                        finishHiddenPrerollToTarget(
+                            format = format,
+                            nextState = SinkState.RUN_WET,
+                            reason = "wet_ready",
+                        )
+                    }
+
+                    prefillTimedOut -> {
+                        finishHiddenPrerollToTarget(
+                            format = format,
+                            nextState = if (desiredEnabled) SinkState.PRIME_DRY else SinkState.GRACE_UNITY,
+                            reason = "prefill_timeout",
+                        )
+                    }
+
+                    isDrainingEos && eosTimedOut -> {
+                        finishHiddenPrerollToTarget(
+                            format = format,
+                            nextState = if (desiredEnabled) SinkState.PRIME_DRY else SinkState.GRACE_UNITY,
+                            reason = "eos_timeout",
+                        )
+                    }
+                }
+            }
+
             SinkState.PRIME_DRY -> {
                 // Switch at exact frame W once wet frames cover W with at least half a block headroom
                 // (or full remaining tail at EOS / cross-format drain).
@@ -1506,6 +1822,7 @@ internal class SourceSeparationAudioSink(
     }
 
     private fun pumpDownstream(format: SeparationAudioFormat) {
+        if (currentState == SinkState.HIDDEN_PREROLL) return
         val sr = format.sampleRateHz
 
         while (true) {
@@ -2075,6 +2392,28 @@ internal class SourceSeparationAudioSink(
         sampleRateHz: Int,
         wasDry: Boolean,
     ) {
+        if (SeparationDiagnostics.enabled) {
+            diagOutputChunksLogged++
+            if (diagOutputChunksLogged <= 4) {
+                SeparationDiagnostics.event(
+                    "INNER_OUTPUT",
+                    "source=${if (wasDry) "DRY" else "WET"} #$diagOutputChunksLogged state=$currentState " +
+                        "frames=$frameCount ptsUs=$ptsUs totalWrittenBefore=$writtenFramesSinceReset " +
+                        "gen=$activeGeneration",
+                )
+            }
+            if (wasDry) {
+                diagDryFramesSinceReset += frameCount
+            } else if (!diagWetCaughtUpLogged && diagDryFramesSinceReset > 0L) {
+                diagWetCaughtUpLogged = true
+                SeparationDiagnostics.event(
+                    "WET_AFTER_DRY",
+                    "dryFrames=$diagDryFramesSinceReset " +
+                        "dryMs=${framesToDurationUs(diagDryFramesSinceReset, sampleRateHz) / 1000.0} " +
+                        "state=$currentState gen=$activeGeneration",
+                )
+            }
+        }
         dryRing.advanceWriteCursorBy(frameCount)
         if (wasDry) {
             hasBufferedDryInInner = true
@@ -2204,6 +2543,7 @@ internal class SourceSeparationAudioSink(
             if (quiescentMs >= INPUT_QUIESCENCE_TAIL_FLUSH_DELAY_MS &&
                 currentState != SinkState.BYPASS &&
                 currentState != SinkState.BYPASS_UNSUPPORTED &&
+                currentState != SinkState.HIDDEN_PREROLL &&
                 !remixActive &&
                 innerPendingBuffer == null &&
                 dryRing.bufferedLeadFrames > 0 &&
@@ -2382,8 +2722,385 @@ internal class SourceSeparationAudioSink(
         return outputByteBuffer
     }
 
+    /**
+     * Consumes the armed manual-seek token on the first post-flush PCM buffer and returns the PTS
+     * that should be used for downstream forwarding, or `null` when the entire buffer was hidden
+     * pre-roll and must not reach the inner sink.
+     */
+    private fun observeOutputStreamOffsetForPcm(presentationTimeUs: Long) {
+        val latest = latestOutputStreamOffsetUs ?: return
+        val verified = verifiedOutputStreamOffsetUs
+        if (verified == null) {
+            if (presentationTimeUs >= latest - OUTPUT_STREAM_OFFSET_EARLY_TOLERANCE_US) {
+                verifiedOutputStreamOffsetUs = latest
+                offsetCandidateAwaitingPcm = false
+            }
+            return
+        }
+        if (latest == verified) {
+            if (presentationTimeUs < latest - OUTPUT_STREAM_OFFSET_EARLY_TOLERANCE_US) {
+                // Decoder timestamps are behind the advertised stream origin, so neither value can
+                // safely anchor hidden seek; clear it and let raw-seek fallback re-anchor.
+                verifiedOutputStreamOffsetUs = null
+            }
+            return
+        }
+        if (!offsetCandidateAwaitingPcm) return
+        offsetCandidateAwaitingPcm = false
+        // Tolerate small negative encoder-delay timestamps, but reject offsets that run ahead of
+        // the decoder clock (e.g. gapless playlist offsets when the decoder base did not advance).
+        if (presentationTimeUs >= latest - OUTPUT_STREAM_OFFSET_EARLY_TOLERANCE_US) {
+            verifiedOutputStreamOffsetUs = latest
+        }
+    }
+
+    private fun consumeHiddenPrerollForIncomingBuffer(
+        buffer: ByteBuffer,
+        presentationTimeUs: Long,
+    ): Long? {
+        var effectivePtsUs = presentationTimeUs
+        // The host may cancel an armed request after flush() copied it onto the audio thread; only
+        // consume tokens still pending in the controller so stale cancelation cannot drop PCM.
+        val request = pendingHiddenPreroll?.takeIf { hiddenSeekPrerollController.isPending(it.token) }
+        if (request == null && pendingHiddenPreroll != null) {
+            pendingHiddenPreroll = null
+        }
+        if (request != null && buffer.hasRemaining() && presentationTimeUs != C.TIME_UNSET) {
+            pendingHiddenPreroll = null
+            hiddenSeekPrerollController.finish(request.token)
+            val eval = activeEval
+            val rawFormat = eval?.audioSinkConfig?.format
+            val separationFormat = eval?.separationFormat
+            val observedFrameSizeBytes = rawFormat?.let { pcmFrameSizeBytesFor(it) } ?: 0
+            val observedSampleRate = rawFormat?.sampleRate ?: 0
+            if (observedFrameSizeBytes > 0 && observedSampleRate > 0) {
+                val observedFrames = buffer.remaining() / observedFrameSizeBytes
+                if (observedFrames > 0) {
+                    val frameDurationUs = (observedFrames.toLong() * 1_000_000L + observedSampleRate - 1) /
+                        observedSampleRate
+                    hiddenSeekPrerollController.noteObservedFrameDuration(request.trackKey, frameDurationUs)
+                }
+            }
+            // Why anchor in the decoder PTS domain: Rhythm's timeline/stream offset can be nonzero
+            // (observed ~1e12 us on device); decoder output PTS is streamOffsetUs + mediaPositionUs
+            // and DefaultAudioSink subtracts outputStreamOffsetUs when mapping back to timeline time.
+            // Validate candidates against the raw seek window: after gapless track changes ExoPlayer
+            // may advance outputStreamOffsetUs even though decoder PCM still uses the prior base.
+            val rawSeekTargetUs = request.rawSeekTargetMs * 1_000L
+            val rawLeadUs = (request.targetPositionUs - rawSeekTargetUs).coerceAtLeast(0L)
+            val capacitySampleRate = rawFormat?.sampleRate ?: separationFormat?.sampleRateHz ?: 0
+            fun isPlausibleOffset(offset: Long?): Boolean {
+                if (offset == null) return false
+                val candidateLeadUs = request.targetPositionUs + offset - presentationTimeUs
+                if (candidateLeadUs <= 0L) return false
+                if (candidateLeadUs > rawLeadUs + HIDDEN_LEAD_PLAUSIBILITY_SLACK_US) return false
+                return capacitySampleRate <= 0 ||
+                    durationUsToFrames(candidateLeadUs, capacitySampleRate) <= dryRing.leadCapacityFrames
+            }
+            val latestOffset = latestOutputStreamOffsetUs
+            val verifiedOffset = verifiedOutputStreamOffsetUs
+            val streamOffsetUs = when {
+                isPlausibleOffset(verifiedOffset) -> verifiedOffset!!
+                isPlausibleOffset(latestOffset) -> {
+                    verifiedOutputStreamOffsetUs = latestOffset
+                    latestOffset!!
+                }
+                else -> {
+                    // Emergency anchor: relate first PCM directly to the raw seek target so hidden
+                    // pre-roll can never drop hundreds of seconds of raw PCM due to a stale offset.
+                    presentationTimeUs - rawSeekTargetUs
+                }
+            }
+            val targetPtsUs = request.targetPositionUs + streamOffsetUs
+            val leadUs = targetPtsUs - presentationTimeUs
+            val wetFormat = if (desiredEnabled &&
+                eval?.isSupported == true &&
+                hiddenPrerollDeferredDrainTarget == null &&
+                currentState != SinkState.BYPASS &&
+                currentState != SinkState.BYPASS_UNSUPPORTED &&
+                currentState != SinkState.DRAIN_TO_BYPASS
+            ) {
+                separationFormat
+            } else {
+                null
+            }
+            var hiddenStarted = false
+            var wetAbortReason = ""
+            var wetLeadFrames = 0L
+            if (wetFormat != null) {
+                val leadFrames = if (leadUs > 0L) {
+                    durationUsToFrames(leadUs, wetFormat.sampleRateHz)
+                } else {
+                    0L
+                }
+                wetLeadFrames = leadFrames
+                if (leadFrames > 0L && leadFrames <= dryRing.leadCapacityFrames.toLong()) {
+                    startHiddenPreroll(
+                        request = request,
+                        firstPtsUs = presentationTimeUs,
+                        targetPtsUs = targetPtsUs,
+                        streamOffsetUs = streamOffsetUs,
+                        format = wetFormat,
+                        leadUs = leadUs,
+                        leadFrames = leadFrames,
+                    )
+                    hiddenStarted = true
+                } else {
+                    wetAbortReason = "wet_lead_out_of_range"
+                }
+            }
+            if (!hiddenStarted) {
+                // Why always raw-drop on fallback: the host still physically sought early,
+                // so even when separation is disabled/unsupported by the time PCM arrives (or the
+                // wet lead is degenerate), the sink must discard exactly the frames before target;
+                // otherwise playback clock and audio stay permanently ahead/behind the logical seek.
+                val sampleRate = rawFormat?.sampleRate ?: separationFormat?.sampleRateHz ?: 0
+                val frameSizeBytes = rawFormat?.let { pcmFrameSizeBytesFor(it) } ?: 0
+                val leadFrames = if (leadUs > 0L && sampleRate > 0 && frameSizeBytes > 0) {
+                    durationUsToFrames(leadUs, sampleRate)
+                } else {
+                    0L
+                }
+                if (leadFrames > 0L) {
+                    if (currentState == SinkState.DRAIN_TO_BYPASS) {
+                        completeDrainToBypass()
+                    }
+                    hiddenRawDropToken = request.token
+                    hiddenRawDropFramesRemaining = leadFrames
+                    hiddenRawDropTotalFrames = leadFrames
+                    hiddenRawDropFrameSizeBytes = frameSizeBytes
+                    hiddenRawDropTargetPtsUs = targetPtsUs
+                    if (SeparationDiagnostics.enabled) {
+                        SeparationDiagnostics.event(
+                            "HIDDEN_RAW_START",
+                            "token=${request.token} state=$currentState " +
+                                "reason=${wetAbortReason.ifEmpty { "separation_unavailable" }} " +
+                                "targetUs=${request.targetPositionUs} targetPtsUs=$targetPtsUs " +
+                                "streamOffsetUs=$streamOffsetUs firstPtsUs=$presentationTimeUs " +
+                                "leadUs=$leadUs leadFrames=$leadFrames wetLeadFrames=$wetLeadFrames " +
+                                "frameSize=$frameSizeBytes sr=$sampleRate",
+                        )
+                    }
+                } else {
+                    hiddenSeekPrerollController.markDisplayCompleted(request.token)
+                    if (SeparationDiagnostics.enabled) {
+                        val reason = when {
+                            leadUs <= 0L -> "non_positive_lead"
+                            wetAbortReason.isNotEmpty() -> wetAbortReason
+                            sampleRate <= 0 || frameSizeBytes <= 0 -> "no_active_format"
+                            else -> "invalid_raw_lead"
+                        }
+                        SeparationDiagnostics.event(
+                            "HIDDEN_ABORT",
+                            "token=${request.token} reason=$reason state=$currentState " +
+                                "targetUs=${request.targetPositionUs} targetPtsUs=$targetPtsUs " +
+                                "streamOffsetUs=$streamOffsetUs firstPtsUs=$presentationTimeUs " +
+                                "leadUs=$leadUs leadFrames=$leadFrames wetLeadFrames=$wetLeadFrames " +
+                                "leadCapacity=${dryRing.leadCapacityFrames} frameSize=$frameSizeBytes " +
+                                "sr=$sampleRate",
+                        )
+                    }
+                }
+            }
+        }
+
+        if (hiddenRawDropFramesRemaining > 0L) {
+            val frameSize = hiddenRawDropFrameSizeBytes
+            if (frameSize <= 0) {
+                hiddenRawDropFramesRemaining = 0L
+                return effectivePtsUs
+            }
+            val framesInBuffer = buffer.remaining() / frameSize
+            val dropFrames = minOf(framesInBuffer.toLong(), hiddenRawDropFramesRemaining).toInt()
+            if (dropFrames > 0) {
+                buffer.position(buffer.position() + dropFrames * frameSize)
+                hiddenRawDropFramesRemaining -= dropFrames.toLong()
+            }
+            if (hiddenRawDropFramesRemaining == 0L) {
+                effectivePtsUs = hiddenRawDropTargetPtsUs
+                hiddenSeekPrerollController.markDisplayCompleted(hiddenRawDropToken)
+                if (SeparationDiagnostics.enabled) {
+                    SeparationDiagnostics.event(
+                        "HIDDEN_RAW_DONE",
+                        "droppedFrames=${hiddenRawDropTotalFrames} targetPtsUs=${hiddenRawDropTargetPtsUs} " +
+                            "remainingBytes=${buffer.remaining()} state=$currentState",
+                    )
+                }
+            }
+            if (!buffer.hasRemaining()) {
+                return null
+            }
+        }
+        return effectivePtsUs
+    }
+
+    private fun startHiddenPreroll(
+        request: HiddenSeekPrerollController.Request,
+        firstPtsUs: Long,
+        targetPtsUs: Long,
+        streamOffsetUs: Long,
+        format: SeparationAudioFormat,
+        leadUs: Long,
+        leadFrames: Long,
+    ) {
+        hiddenPrerollToken = request.token
+        hiddenPrerollLeadFrames = leadFrames
+        hiddenPrerollTargetPtsUs = targetPtsUs
+        hiddenPrerollStartMs = clockMs()
+        hiddenPrerollTargetInputMs = TIME_UNSET_MS
+        hiddenPrerollDeferredDrainTarget = null
+        // Why anchor at leadFrames rather than 0: dryRing/wetRing coordinates start at the raw
+        // decoder seek point (target minus the raw seek offset). Pre-roll frames below leadFrames
+        // are discarded; the first forwarded target frame is anchored to the logical seek target
+        // translated into the decoder PTS domain.
+        outputAnchorFrame = leadFrames
+        outputAnchorPtsUs = targetPtsUs
+        prefillFirstFrameMs = TIME_UNSET_MS
+        gainMixer.snapToGains(userTargetGains)
+        if (SeparationDiagnostics.enabled) {
+            val requiredFrames = requiredHiddenPrerollFramesForRate(format.sampleRateHz)
+            SeparationDiagnostics.event(
+                "HIDDEN_START",
+                "token=${request.token} targetUs=${request.targetPositionUs} targetPtsUs=$targetPtsUs " +
+                    "streamOffsetUs=$streamOffsetUs firstPtsUs=$firstPtsUs leadUs=$leadUs " +
+                    "leadFrames=$leadFrames requiredFrames=$requiredFrames " +
+                    "sr=${format.sampleRateHz} state=$currentState " +
+                    "sessionReady=${workerExecutor.isSessionReady} enginePrepared=$enginePreparedForGeneration " +
+                    "gen=$activeGeneration",
+            )
+        }
+        transitionState(SinkState.HIDDEN_PREROLL)
+        startHiddenPrerollPumpPolling(request.token)
+    }
+
+    private fun startHiddenPrerollPumpPolling(token: Long) {
+        stopHiddenPrerollPumpPolling()
+        val looper = Looper.myLooper() ?: return
+        val handler = Handler(looper)
+        hiddenPumpHandler = handler
+        hiddenPumpToken = token
+        var attempts = 0
+        lateinit var runnable: Runnable
+        runnable = Runnable {
+            if (hiddenPumpToken != token) return@Runnable
+            attempts++
+            val format = activeEval?.separationFormat
+            if (format == null) {
+                stopHiddenPrerollPumpPolling()
+                return@Runnable
+            }
+            if (hiddenPrerollToken == token) {
+                advanceStateTransitions(format)
+            }
+            pumpDownstream(format)
+            // Keep ticking while hidden pre-roll is unresolved or while the first target chunk is
+            // still waiting on inner backpressure; otherwise stop immediately.
+            val stillNeedsTicks = hiddenPrerollToken == token || innerPendingBuffer != null
+            if (stillNeedsTicks && attempts < MAX_HIDDEN_PUMP_POLL_TICKS) {
+                handler.postDelayed(runnable, HIDDEN_PUMP_POLL_INTERVAL_MS)
+            } else if (hiddenPumpToken == token) {
+                stopHiddenPrerollPumpPolling()
+            }
+        }
+        hiddenPumpRunnable = runnable
+        handler.postDelayed(runnable, HIDDEN_PUMP_POLL_INTERVAL_MS)
+    }
+
+    private fun stopHiddenPrerollPumpPolling() {
+        hiddenPumpHandler?.let { handler ->
+            hiddenPumpRunnable?.let { handler.removeCallbacks(it) }
+        }
+        hiddenPumpHandler = null
+        hiddenPumpRunnable = null
+        hiddenPumpToken = 0L
+    }
+
+    private fun finishHiddenPrerollToTarget(
+        format: SeparationAudioFormat,
+        nextState: SinkState?,
+        reason: String,
+    ) {
+        val requestedTarget = hiddenPrerollLeadFrames
+        // EOS-short finish may reach here with fewer decoded frames than the logical target; anchor
+        // at the frames that actually exist so cursors never point past totalWrittenFrames.
+        val target = minOf(requestedTarget, dryRing.totalWrittenFrames)
+        val targetInputReady = dryRing.totalWrittenFrames >= requestedTarget
+        val wetAtTarget = if (enginePreparedForGeneration) {
+            wetStemRingBuffer.availableFramesFrom(activeGeneration, requestedTarget)
+        } else {
+            0
+        }
+        if (dryRing.writeCursorFrames < target) {
+            dryRing.advanceWriteCursorTo(target)
+        }
+        wetStemRingBuffer.advanceReadCursorTo(activeGeneration, target)
+        val targetPtsUs = hiddenPrerollTargetPtsUs
+        outputAnchorFrame = target
+        if (targetPtsUs != DownstreamLatencyCalibrator.TIME_UNSET) {
+            outputAnchorPtsUs = targetPtsUs
+        }
+        if (SeparationDiagnostics.enabled) {
+            val waitedAfterTargetMs = if (hiddenPrerollTargetInputMs != TIME_UNSET_MS) {
+                clockMs() - hiddenPrerollTargetInputMs
+            } else {
+                -1L
+            }
+            val totalHiddenMs = if (hiddenPrerollStartMs != TIME_UNSET_MS) {
+                clockMs() - hiddenPrerollStartMs
+            } else {
+                -1L
+            }
+            SeparationDiagnostics.event(
+                "HIDDEN_DONE",
+                "reason=$reason gen=$activeGeneration leadFrames=$requestedTarget targetUs=$targetPtsUs " +
+                    "wetAtTarget=$wetAtTarget targetInputReady=$targetInputReady " +
+                    "waitedAfterTargetMs=$waitedAfterTargetMs totalHiddenMs=$totalHiddenMs " +
+                    "next=${nextState ?: "DRAIN"} buffered=${dryRing.bufferedLeadFrames} " +
+                    "cursor=${dryRing.writeCursorFrames} sr=${format.sampleRateHz} " +
+                    "sessionReady=${workerExecutor.isSessionReady} enginePrepared=$enginePreparedForGeneration",
+            )
+        }
+        hiddenSeekPrerollController.markDisplayCompleted(hiddenPrerollToken)
+        hiddenPrerollToken = 0L
+        hiddenPrerollLeadFrames = 0L
+        hiddenPrerollTargetPtsUs = DownstreamLatencyCalibrator.TIME_UNSET
+        hiddenPrerollStartMs = TIME_UNSET_MS
+        hiddenPrerollTargetInputMs = TIME_UNSET_MS
+        hiddenPrerollDeferredDrainTarget = null
+        if (nextState != null) {
+            when (nextState) {
+                SinkState.RUN_WET -> gainMixer.snapToGains(userTargetGains)
+                SinkState.GRACE_UNITY -> gainMixer.snapToGains(SourceSeparationMixCurve.UNITY_GAINS)
+                else -> Unit
+            }
+            transitionState(nextState)
+        }
+    }
+
+    private fun cancelPendingHiddenPreroll() {
+        pendingHiddenPreroll?.let { hiddenSeekPrerollController.finish(it.token) }
+        pendingHiddenPreroll = null
+        stopHiddenPrerollPumpPolling()
+        hiddenSeekPrerollController.cancel()
+    }
+
+    private fun requiredHiddenPrerollFramesForRate(sampleRateHz: Int): Long {
+        if (sampleRateHz <= 0) return HiddenSeekPrerollController.MODEL_PREROLL_FRAMES_44K.toLong()
+        return ceil(
+            HiddenSeekPrerollController.MODEL_PREROLL_FRAMES_44K.toDouble() * sampleRateHz / 44_100.0,
+        ).toLong()
+    }
+
+    private fun pcmFrameSizeBytesFor(format: Format): Int {
+        val encoding = mapMedia3PcmEncoding(format.pcmEncoding) ?: return 0
+        if (format.channelCount <= 0) return 0
+        return format.channelCount * encoding.bytesPerSample
+    }
+
     private fun clearStreamPipelineState(preservePausedRefill: Boolean) {
+        stopHiddenPrerollPumpPolling()
         bypassInnerPendingBuffer = null
+        bypassInnerPendingPtsUs = 0L
         innerPendingBuffer = null
         innerPendingFrameCount = 0
         innerPendingPtsUs = 0L
@@ -2419,6 +3136,17 @@ internal class SourceSeparationAudioSink(
         clearPostResumeAdvanceLatch()
         prefillFirstFrameMs = TIME_UNSET_MS
         absorbLeadStartMs = TIME_UNSET_MS
+        hiddenPrerollToken = 0L
+        hiddenRawDropToken = 0L
+        hiddenPrerollLeadFrames = 0L
+        hiddenPrerollTargetPtsUs = DownstreamLatencyCalibrator.TIME_UNSET
+        hiddenPrerollStartMs = TIME_UNSET_MS
+        hiddenPrerollTargetInputMs = TIME_UNSET_MS
+        hiddenPrerollDeferredDrainTarget = null
+        hiddenRawDropFramesRemaining = 0L
+        hiddenRawDropTotalFrames = 0L
+        hiddenRawDropFrameSizeBytes = 0
+        hiddenRawDropTargetPtsUs = DownstreamLatencyCalibrator.TIME_UNSET
         pausedRefillWrittenFrames = 0L
         if (!preservePausedRefill) {
             pausedRefillActive = false
@@ -2545,6 +3273,25 @@ internal class SourceSeparationAudioSink(
     }
 
     private fun transitionState(newState: SinkState) {
+        if (SeparationDiagnostics.enabled && currentState != newState) {
+            val w = dryRing.writeCursorFrames
+            val wetAvail = if (enginePreparedForGeneration) {
+                wetStemRingBuffer.availableFramesFrom(activeGeneration, w)
+            } else {
+                0
+            }
+            val prefillAgeMs = if (prefillFirstFrameMs != TIME_UNSET_MS) {
+                clockMs() - prefillFirstFrameMs
+            } else {
+                -1L
+            }
+            SeparationDiagnostics.event(
+                "STATE",
+                "${currentState}->${newState} w=$w buffered=${dryRing.bufferedLeadFrames} " +
+                    "wetAvail=$wetAvail prefillAgeMs=$prefillAgeMs " +
+                    "sessionReady=${workerExecutor.isSessionReady} gen=$activeGeneration",
+            )
+        }
         if (currentState != newState) {
             currentState = newState
         }
@@ -2605,6 +3352,7 @@ internal class SourceSeparationAudioSink(
                 SinkState.BYPASS_UNSUPPORTED -> SeparationSessionPhase.BYPASS_UNSUPPORTED
                 SinkState.PREFILL_WET,
                 SinkState.ABSORB_LEAD,
+                SinkState.HIDDEN_PREROLL,
                 -> if (workerExecutor.isSessionLoading) {
                     SeparationSessionPhase.LOADING_MODEL
                 } else {
@@ -2726,6 +3474,14 @@ internal class SourceSeparationAudioSink(
     companion object {
         const val DEFAULT_PREFILL_MAX_MS: Long = 60L
         const val DEFAULT_ABSORB_LEAD_WAIT_MAX_MS: Long = 50L
+        // Why 300 ms: multi-channel resampled tracks (e.g. 48 kHz 6ch E-AC3) need ~25-38 ms per
+        // engine block, so a hidden 5-block pre-roll can reach ~155 ms under load. Keep ample
+        // headroom so hidden pre-roll completes wet instead of falling back to a dry segment.
+        private const val HIDDEN_PREFILL_MAX_MS: Long = 300L
+        private const val HIDDEN_PUMP_POLL_INTERVAL_MS: Long = 2L
+        private const val MAX_HIDDEN_PUMP_POLL_TICKS: Int = 200
+        private const val OUTPUT_STREAM_OFFSET_EARLY_TOLERANCE_US: Long = 100_000L
+        private const val HIDDEN_LEAD_PLAUSIBILITY_SLACK_US: Long = 150_000L
         const val DEFAULT_EOS_HARD_TIMEOUT_MS: Long = 2_000L
         const val DEFAULT_PAUSED_REFILL_TARGET_US: Long = 500_000L
         private const val TARGET_LEAD_AT_44K_FRAMES: Int = BsLocoRgModelContract.BLOCK_SAMPLES * 2 // 8,192
