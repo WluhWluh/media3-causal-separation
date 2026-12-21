@@ -78,6 +78,7 @@ class SourceSeparationAudioSinkTest {
         var bufferSizeUs: Long = 500_000L
         var currentPositionUs: Long = AudioSink.CURRENT_POSITION_NOT_SET
         var rejectNextHandleBufferCount: Int = 0
+        var deferPlayToEndOfStreamCount: Int = 0
         var lastRejectedBufferRef: ByteBuffer? = null
         var enforceReferenceIdentity: Boolean = true
         var playing: Boolean = false
@@ -165,6 +166,11 @@ class SourceSeparationAudioSinkTest {
 
         override fun playToEndOfStream() {
             playToEosCount++
+            if (deferPlayToEndOfStreamCount > 0) {
+                deferPlayToEndOfStreamCount--
+                events.add("eos_deferred")
+                return
+            }
             ended = true
             events.add("eos")
         }
@@ -2238,6 +2244,129 @@ class SourceSeparationAudioSinkTest {
             listener!!.onUnderrun(22_050, 500L, 320L)
             assertEquals(underrunsBefore + 1, h.calibrator.underrunCount)
         } finally {
+            h.shutdown()
+        }
+    }
+
+    @Test
+    fun playToEndOfStreamRetriesForwardingUntilInnerFinishesDraining() {
+        val h = Harness()
+        try {
+            h.sink.configure(pcmConfig("eos-inner-backpressure"))
+            h.sink.setSeparationEnabled(enabled = true, blend = 1.0f)
+            h.waitForSessionReady()
+            h.sink.play()
+            h.sink.flush()
+
+            assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), 0L, 1))
+            h.waitForWetFrames(2_560)
+            assertTrue(h.sink.handleBuffer(makePcm16Buffer(1_024), 92_879L, 1))
+            assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, h.sink.currentState)
+
+            // Simulate DefaultAudioSink.drainToEndOfStream() returning false on the first 3 calls
+            // because AudioTrack is full right after pumping the final dryRing tail.
+            h.inner.deferPlayToEndOfStreamCount = 3
+
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (System.nanoTime() < deadline && h.inner.playToEosCount < 1) {
+                h.sink.playToEndOfStream()
+                Thread.sleep(10)
+            }
+            assertEquals(1, h.inner.playToEosCount)
+            assertFalse("Sink must not report ended while inner has not finished draining", h.sink.isEnded())
+
+            // Two more calls stay deferred; the fourth forwarded call completes inner drain.
+            h.sink.playToEndOfStream()
+            assertEquals(2, h.inner.playToEosCount)
+            assertFalse(h.sink.isEnded())
+
+            h.sink.playToEndOfStream()
+            assertEquals(3, h.inner.playToEosCount)
+            assertFalse(h.sink.isEnded())
+
+            h.sink.playToEndOfStream()
+            assertEquals(4, h.inner.playToEosCount)
+            assertTrue("Sink must finish EOS once retried inner.playToEndOfStream() completes", h.sink.isEnded())
+
+            // Once inner reports isEnded()==true, extra polls do not redundantly call inner again.
+            repeat(3) { h.sink.playToEndOfStream() }
+            assertEquals(4, h.inner.playToEosCount)
+        } finally {
+            h.shutdown()
+        }
+    }
+
+    @Test
+    fun inputQuiescenceDoesNotFlushTailAsDryAfterPlayToEndOfStreamRequested() {
+        val allowDrain = CountDownLatch(1)
+        val blockCount = AtomicInteger(0)
+        val h = Harness(
+            sessionRunHook = {
+                // Allow initial 2 blocks to enter RUN_WET, then pause worker during EOS tail drain.
+                if (blockCount.incrementAndGet() >= 3) {
+                    allowDrain.await(5, TimeUnit.SECONDS)
+                }
+            },
+        )
+        try {
+            h.sink.configure(pcmConfig("eos-no-dry-quiescence"))
+            h.sink.setSeparationEnabled(enabled = true, blend = 1.0f)
+            h.waitForSessionReady()
+            h.sink.play()
+            h.sink.flush()
+
+            var fedFrames = 0L
+            repeat(2) {
+                assertTrue(
+                    h.sink.handleBuffer(
+                        makePcm16Buffer(4_096),
+                        SourceSeparationAudioSink.framesToDurationUs(fedFrames, 44_100),
+                        1,
+                    ),
+                )
+                fedFrames += 4_096L
+                h.waitForWetFrames((it + 1) * 4_096 - 1_536)
+            }
+            assertTrue(
+                h.sink.handleBuffer(
+                    makePcm16Buffer(1_024),
+                    SourceSeparationAudioSink.framesToDurationUs(fedFrames, 44_100),
+                    1,
+                ),
+            )
+            fedFrames += 1_024L
+            assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, h.sink.currentState)
+
+            // Request real EOS while the worker is still finishing the trailing partial block.
+            h.sink.playToEndOfStream()
+            val bytesAtEosStart = h.inner.writtenBytesTotal
+
+            // Advance past the 120 ms quiescence threshold (still well below 2000 ms EOS timeout).
+            h.clockMs.addAndGet(200L)
+            h.sink.getCurrentPositionUs(/* sourceEnded = */ false)
+            assertEquals(
+                "Quiescence must not demote RUN_WET to PRIME_DRY while real EOS wet drain is pending",
+                SourceSeparationAudioSink.SinkState.RUN_WET,
+                h.sink.currentState,
+            )
+            assertEquals(
+                "Quiescence must not flush WOLA tail as dry during real EOS",
+                bytesAtEosStart,
+                h.inner.writtenBytesTotal,
+            )
+
+            // Release worker -> wet EOS completes cleanly in RUN_WET.
+            allowDrain.countDown()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (System.nanoTime() < deadline && !h.sink.isEnded()) {
+                h.sink.playToEndOfStream()
+                Thread.sleep(10)
+            }
+            assertTrue(h.sink.isEnded())
+            assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, h.sink.currentState)
+            assertEquals(fedFrames * 4L, h.inner.writtenBytesTotal)
+        } finally {
+            allowDrain.countDown()
             h.shutdown()
         }
     }

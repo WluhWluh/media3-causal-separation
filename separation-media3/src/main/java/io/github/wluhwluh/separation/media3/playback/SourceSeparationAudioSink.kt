@@ -997,18 +997,34 @@ internal class SourceSeparationAudioSink(
                 return
             }
             if (eosRequested &&
-                !eosForwardedToInner &&
                 !remixActive &&
                 innerPendingBuffer == null &&
                 dryRing.bufferedLeadFrames == 0
             ) {
+                val firstForward = !eosForwardedToInner
+                // Why keep forwarding while !super.isEnded(): Media3's DefaultAudioSink only sets
+                // handledEndOfStream=true and calls audioOutput.stop() once drainToEndOfStream()
+                // flushes its AudioProcessingPipeline and outputBuffer into AudioTrack. Because
+                // AudioTrack is often full immediately after pumping dryRing's tail, the first
+                // call can return without ending; blocking subsequent renderer polls strands
+                // handledEndOfStream=false forever (AudioFlinger underrun timeout and ExoPlayer
+                // stuck in STATE_READY at end of playlist). Repeat calls after inner completes
+                // drainToEndOfStream() are a cheap no-op in DefaultAudioSink.
+                if (firstForward || !super.isEnded()) {
+                    super.playToEndOfStream()
+                }
                 eosForwardedToInner = true
-                super.playToEndOfStream()
+                if (firstForward) {
+                    publishPendingDisableStateIfIdle()
+                }
+            }
+        } else if (!eosForwardedToInner || !super.isEnded()) {
+            val firstForward = !eosForwardedToInner
+            super.playToEndOfStream()
+            eosForwardedToInner = true
+            if (firstForward) {
                 publishPendingDisableStateIfIdle()
             }
-        } else if (!eosForwardedToInner) {
-            eosForwardedToInner = true
-            super.playToEndOfStream()
         }
     }
 
@@ -2540,7 +2556,11 @@ internal class SourceSeparationAudioSink(
             advanceStateTransitions(format)
             pumpDownstream(format)
 
-            if (quiescentMs >= INPUT_QUIESCENCE_TAIL_FLUSH_DELAY_MS &&
+            // Skip quiescent dry tail flushing once real EOS has been requested: playToEndOfStream()
+            // already submitted worker drainEos() for full wet WOLA tail output and guards hangs
+            // with eosHardTimeoutMs, so AudioTrack backpressure > 120 ms must not leak dry audio.
+            if (!eosRequested &&
+                quiescentMs >= INPUT_QUIESCENCE_TAIL_FLUSH_DELAY_MS &&
                 currentState != SinkState.BYPASS &&
                 currentState != SinkState.BYPASS_UNSUPPORTED &&
                 currentState != SinkState.HIDDEN_PREROLL &&
