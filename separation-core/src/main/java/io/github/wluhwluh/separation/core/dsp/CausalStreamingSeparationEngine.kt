@@ -75,33 +75,39 @@ private class DirectFloatBufferSlot {
 }
 
 /**
- * Per-slot pure-Kotlin FP32 causal DSP state (`~90 KiB`, No-AGC) servicing one stereo pair or
- * mono-duplicated slot at `44.1 kHz` on the JVM reference path.
+ * Per-slot pure-Kotlin FP32 causal DSP state (`~105 KiB`, No-AGC) servicing one stereo pair or
+ * mono-duplicated slot at `44.1 kHz` on the JVM reference path for `causal-bs-locorg-v2` (`L = 4`).
  *
- * `inBuf` (`5,632 × 2` floats) serves simultaneously as the STFT analysis lookback buffer and the
- * `1,536`-sample (`WOLA_DELAY_SAMPLES`) dry mix alignment delay line, matching C++
- * `bs_locorg::PairDspState`.
+ * `inBuf` (`7,680 × 2` floats) serves simultaneously as the STFT analysis lookback buffer
+ * (`inBuf[2048..7679]` = `[prev_1536, curr_4096]`) and the `3,584`-sample (`TOTAL_DELAY_SAMPLES =
+ * WOLA_DELAY_SAMPLES + LOOKAHEAD_DELAY_SAMPLES`) dry mix alignment delay line, matching C++
+ * `bs_locorg::PairDspState`. `sRing` retains the prior block's last 4 frames' unit-RMS scales so
+ * WOLA rescales `vocalCore[t]` by `sAligned[t]`.
  */
 internal class PairDspSlot {
     private val synth = StreamingWolaSynthesiser(FRAMES_PER_BLOCK)
-    private val inBuf = FloatArray((WOLA_DELAY_SAMPLES + BLOCK_SAMPLES) * 2)
+    private val inBuf = FloatArray((TOTAL_DELAY_SAMPLES + BLOCK_SAMPLES) * 2)
+    private val sRing = FloatArray(LOOKAHEAD_FRAMES)
+    private val sAlignedScratch = FloatArray(FRAMES_PER_BLOCK)
 
     fun reset() {
         synth.reset()
         inBuf.fill(0.0f)
+        sRing.fill(0.0f)
     }
 
     /**
-     * Primes `inBuf[0..1535]` with real past dry audio (`count <= BLOCK_SAMPLES`) without emitting
-     * output or advancing WOLA.
+     * Primes `inBuf[0..3583]` as a `3,584`-frame shift register with real past dry audio
+     * (`count <= BLOCK_SAMPLES`) without emitting output or advancing WOLA. Priming `1,536` frames
+     * places them at `inBuf[2048..3583]` (exact STFT lookback window).
      */
     fun primeChunk(sanitizedStereoChunk: FloatArray, count: Int) {
         if (count <= 0) return
         require(count <= BLOCK_SAMPLES) { "primeChunk expects count <= $BLOCK_SAMPLES, got $count" }
 
-        val delayFloats = WOLA_DELAY_SAMPLES shl 1
-        if (count >= WOLA_DELAY_SAMPLES) {
-            val srcStartFloats = (count - WOLA_DELAY_SAMPLES) shl 1
+        val delayFloats = TOTAL_DELAY_SAMPLES shl 1
+        if (count >= TOTAL_DELAY_SAMPLES) {
+            val srcStartFloats = (count - TOTAL_DELAY_SAMPLES) shl 1
             System.arraycopy(sanitizedStereoChunk, srcStartFloats, inBuf, 0, delayFloats)
         } else {
             val shiftFloats = count shl 1
@@ -130,11 +136,11 @@ internal class PairDspSlot {
         vocalOutStereo: FloatArray,
         delayedMixOutStereo: FloatArray?,
     ): Boolean {
-        val delayFloats = WOLA_DELAY_SAMPLES shl 1
+        val delayFloats = TOTAL_DELAY_SAMPLES shl 1
         val blockFloats = BLOCK_SAMPLES shl 1
         System.arraycopy(sanitizedMixStereo, 0, inBuf, delayFloats, blockFloats)
 
-        // `inBuf[0 .. blockFloats-1]` holds the exact 1,536-sample delayed dry mix for this block.
+        // `inBuf[0 .. blockFloats-1]` holds the exact 3,584-sample delayed dry mix for this block.
         if (delayedMixOutStereo != null) {
             System.arraycopy(inBuf, 0, delayedMixOutStereo, 0, blockFloats)
         }
@@ -144,12 +150,13 @@ internal class PairDspSlot {
             packedNormOut = packedScratch,
             alignedEnvOut = alignedEnvScratch,
             sTOut = sTScratch,
+            startFrame = LOOKAHEAD_FRAMES,
         )
         System.arraycopy(inBuf, blockFloats, inBuf, 0, delayFloats)
 
         session.runPair(pairIndex, packedScratch, alignedEnvScratch, vocalSpecScratch)
 
-        // Gate 1: validate model spectrum BEFORE WOLA overlap-add so NaN can never poison `acc`.
+        // Gate 1: validate model spectrum and frame scales BEFORE WOLA overlap-add so NaN can never poison `acc`.
         var specFinite = true
         for (i in 0 until VOCAL_SPEC_FLOATS) {
             if (!vocalSpecScratch[i].isFinite()) {
@@ -157,14 +164,38 @@ internal class PairDspSlot {
                 break
             }
         }
+        if (specFinite) {
+            for (t in 0 until FRAMES_PER_BLOCK) {
+                if (!sTScratch[t].isFinite()) {
+                    specFinite = false
+                    break
+                }
+            }
+        }
+        if (specFinite) {
+            for (t in 0 until LOOKAHEAD_FRAMES) {
+                if (!sRing[t].isFinite()) {
+                    specFinite = false
+                    break
+                }
+            }
+        }
         if (!specFinite) {
             synth.advanceZeroBlock()
+            sRing.fill(0.0f)
             session.resetPairCache(pairIndex)
             vocalOutStereo.fill(0.0f, 0, blockFloats)
             return true
         }
 
-        synth.addBlockAndPop(vocalSpecScratch, vocalOutStereo, sTScratch)
+        for (t in 0 until LOOKAHEAD_FRAMES) {
+            sAlignedScratch[t] = sRing[t]
+        }
+        for (t in LOOKAHEAD_FRAMES until FRAMES_PER_BLOCK) {
+            sAlignedScratch[t] = sTScratch[t - LOOKAHEAD_FRAMES]
+        }
+
+        synth.addBlockAndPop(vocalSpecScratch, vocalOutStereo, sAlignedScratch)
 
         // Gate 2: validate synthesized stereo PCM for finite output.
         var outFinite = true
@@ -176,9 +207,13 @@ internal class PairDspSlot {
         }
         if (!outFinite) {
             synth.reset()
+            sRing.fill(0.0f)
             session.resetPairCache(pairIndex)
             vocalOutStereo.fill(0.0f, 0, blockFloats)
             return true
+        }
+        for (t in 0 until LOOKAHEAD_FRAMES) {
+            sRing[t] = sTScratch[FRAMES_PER_BLOCK - LOOKAHEAD_FRAMES + t]
         }
         return false
     }
@@ -186,7 +221,8 @@ internal class PairDspSlot {
     private companion object {
         const val FRAMES_PER_BLOCK = BsLocoRgModelContract.FRAMES_PER_BLOCK
         const val BLOCK_SAMPLES = BsLocoRgModelContract.BLOCK_SAMPLES
-        const val WOLA_DELAY_SAMPLES = BsLocoRgModelContract.WOLA_DELAY_SAMPLES
+        const val LOOKAHEAD_FRAMES = BsLocoRgModelContract.LOOKAHEAD_FRAMES
+        const val TOTAL_DELAY_SAMPLES = BsLocoRgModelContract.TOTAL_DELAY_SAMPLES
         const val VOCAL_SPEC_FLOATS = FRAMES_PER_BLOCK * BsLocoRgModelContract.BINS * 4
     }
 }
@@ -393,7 +429,7 @@ internal class InterleavedFrameQueue(
 }
 
 /**
- * End-to-end causal streaming source-separation engine for `causal-bs-locorg-v1`, supporting
+ * End-to-end causal streaming source-separation engine for `causal-bs-locorg-v2`, supporting
  * `1..24` channels and `16..192 kHz` linear PCM.
  *
  * Execution backends:
@@ -489,7 +525,7 @@ class CausalStreamingSeparationEngine(
 
     // Streaming cursors & lifecycle flags.
     private var accum44kFrames: Int = 0
-    private var warmup44kRemaining: Int = WOLA_DELAY_SAMPLES
+    private var warmup44kRemaining: Int = TOTAL_DELAY_SAMPLES
     private var totalReal44kFrames: Long = 0L
     private var totalEmitted44kFrames: Long = 0L
 
@@ -593,7 +629,7 @@ class CausalStreamingSeparationEngine(
             bypassDelayLines = if (bypassCount == bypassDelayLines.size) {
                 bypassDelayLines.also { lines -> for (line in lines) line.reset() }
             } else {
-                Array(bypassCount) { MonoDelayLine(WOLA_DELAY_SAMPLES) }
+                Array(bypassCount) { MonoDelayLine(TOTAL_DELAY_SAMPLES) }
             }
 
             accum44k = ensureArraySize(accum44k, BLOCK_SAMPLES * ch)
@@ -639,8 +675,8 @@ class CausalStreamingSeparationEngine(
             upResampler = up
 
             val initialDryFrames = maxOf(
-                BLOCK_SAMPLES,
-                ((BLOCK_SAMPLES.toLong() * format.sampleRateHz) / MODEL_SAMPLE_RATE_HZ).toInt() +
+                BLOCK_SAMPLES + TOTAL_DELAY_SAMPLES,
+                (((BLOCK_SAMPLES + TOTAL_DELAY_SAMPLES).toLong() * format.sampleRateHz) / MODEL_SAMPLE_RATE_HZ).toInt() +
                     down.halfTaps + RESAMPLED_CHUNK_FRAMES + 512,
             )
             val prevQueue = drySrcQueue
@@ -1099,7 +1135,7 @@ class CausalStreamingSeparationEngine(
 
     private fun resetInternalCursors() {
         accum44kFrames = 0
-        warmup44kRemaining = WOLA_DELAY_SAMPLES
+        warmup44kRemaining = TOTAL_DELAY_SAMPLES
         totalInputFrames = 0L
         totalOutputFrames = 0L
         totalReal44kFrames = 0L
@@ -1744,6 +1780,9 @@ class CausalStreamingSeparationEngine(
         const val FRAMES_PER_BLOCK = BsLocoRgModelContract.FRAMES_PER_BLOCK
         const val BLOCK_SAMPLES = BsLocoRgModelContract.BLOCK_SAMPLES
         const val WOLA_DELAY_SAMPLES = BsLocoRgModelContract.WOLA_DELAY_SAMPLES
+        const val LOOKAHEAD_FRAMES = BsLocoRgModelContract.LOOKAHEAD_FRAMES
+        const val LOOKAHEAD_DELAY_SAMPLES = BsLocoRgModelContract.LOOKAHEAD_DELAY_SAMPLES
+        const val TOTAL_DELAY_SAMPLES = BsLocoRgModelContract.TOTAL_DELAY_SAMPLES
         const val BASE_BLOCK_BUDGET_MS = BLOCK_SAMPLES * 1000.0 / MODEL_SAMPLE_RATE_HZ
 
         private const val PACKED_FLOATS = FRAMES_PER_BLOCK * BsLocoRgModelContract.BINS * 4

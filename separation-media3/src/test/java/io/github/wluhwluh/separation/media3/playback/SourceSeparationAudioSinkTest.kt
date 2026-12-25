@@ -252,7 +252,12 @@ class SourceSeparationAudioSinkTest {
         val resetCount = AtomicInteger(0)
         val runCount = AtomicInteger(0)
 
-        override fun configurePairCount(pairCount: Int) = Unit
+        private val lookaheadFloats = BsLocoRgModelContract.LOOKAHEAD_FRAMES * BsLocoRgModelContract.BINS * 4
+        private val perPairRing = Array(24) { FloatArray(lookaheadFloats) }
+
+        override fun configurePairCount(pairCount: Int) {
+            perPairRing.forEach { it.fill(0.0f) }
+        }
         override fun ensurePairCapacity(minPairCount: Int) = Unit
         override fun runPair(
             pairIndex: Int,
@@ -261,17 +266,26 @@ class SourceSeparationAudioSinkTest {
             vocalOutput: FloatArray,
         ) {
             runHook?.invoke()
-            // Emit scaled spectrum as vocal so vocal & accomp are both clearly non-zero.
+            // Simulate L=4 lookahead delay + scaled spectrum as vocal so vocal & accomp stay exact.
             val n = minOf(packedInput.size, vocalOutput.size)
-            for (i in 0 until n) {
-                vocalOutput[i] = packedInput[i] * vocalScale
+            val ring = perPairRing[pairIndex.coerceIn(0, perPairRing.lastIndex)]
+            val keep = n - lookaheadFloats
+            for (i in 0 until lookaheadFloats) {
+                vocalOutput[i] = ring[i] * vocalScale
             }
+            for (i in 0 until keep) {
+                vocalOutput[lookaheadFloats + i] = packedInput[i] * vocalScale
+            }
+            System.arraycopy(packedInput, keep, ring, 0, lookaheadFloats)
             runCount.incrementAndGet()
         }
 
-        override fun resetPairCache(pairIndex: Int) = Unit
+        override fun resetPairCache(pairIndex: Int) {
+            perPairRing[pairIndex.coerceIn(0, perPairRing.lastIndex)].fill(0.0f)
+        }
         override fun resetCaches() {
             resetCount.incrementAndGet()
+            perPairRing.forEach { it.fill(0.0f) }
         }
 
         override fun close() {
@@ -538,7 +552,7 @@ class SourceSeparationAudioSinkTest {
             assertFalse("hasPendingData must stay false before Block 0 writes", hot.sink.hasPendingData())
 
             assertTrue(hot.sink.handleBuffer(makePcm16Buffer(4_096), 0L, 1))
-            hot.waitForWetFrames(2_560)
+            hot.waitForWetFrames(512)
             // Next handleBuffer transitions PREFILL_WET -> RUN_WET and emits wet frames.
             assertTrue(hot.sink.handleBuffer(makePcm16Buffer(1_024), 92_879L, 1))
             assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, hot.sink.currentState)
@@ -595,7 +609,7 @@ class SourceSeparationAudioSinkTest {
             // Still within 60 ms of first non-empty frame arrival -> must remain in PREFILL_WET!
             assertEquals(SourceSeparationAudioSink.SinkState.PREFILL_WET, h.sink.currentState)
             runGate.countDown()
-            h.waitForWetFrames(2_560)
+            h.waitForWetFrames(512)
             h.clockMs.addAndGet(15L)
             assertTrue(h.sink.handleBuffer(makePcm16Buffer(1_024), 5_092_879L, 1))
             assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, h.sink.currentState)
@@ -702,7 +716,7 @@ class SourceSeparationAudioSinkTest {
 
             // Burst enough lead (~8192 frames) and wait for wet frames -> transitions to RUN_WET.
             assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), 139_319L, 1))
-            h.waitForWetFrames(2_560)
+            h.waitForWetFrames(512)
             assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), 232_199L, 1))
             assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, h.sink.currentState)
 
@@ -752,7 +766,7 @@ class SourceSeparationAudioSinkTest {
 
             // Enter RUN_WET.
             assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), 0L, 1))
-            h.waitForWetFrames(2_560)
+            h.waitForWetFrames(512)
             assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), 92_879L, 1))
             assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, h.sink.currentState)
 
@@ -766,7 +780,7 @@ class SourceSeparationAudioSinkTest {
                 // Make lastWrittenEndPtsUs - innerPosUs = 700 ms (innerBuf 500 ms + downstream 200 ms).
                 h.inner.rejectNextHandleBufferCount = 1
                 h.sink.handleBuffer(makePcm16Buffer(2_048), 185_759L + i * 46_439L, 1)
-                h.waitForWetFrames(2_560 + (i + 1) * 2_048)
+                h.waitForWetFrames(512 + (i + 1) * 2_048)
                 h.inner.rejectNextHandleBufferCount = 0
                 h.sink.handleBuffer(makePcm16Buffer(1_024), 400_000L + i * 23_219L, 1)
             }
@@ -801,7 +815,7 @@ class SourceSeparationAudioSinkTest {
 
             // Feed 4096 frames and wait for Block 0.
             assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), 0L, 1))
-            h.waitForWetFrames(2_560)
+            h.waitForWetFrames(512)
 
             // Reject first inner.handleBuffer() -> FakeInnerAudioSink asserts exact `===` same ByteBuffer on retry!
             h.inner.rejectNextHandleBufferCount = 1
@@ -878,7 +892,7 @@ class SourceSeparationAudioSinkTest {
 
             val session = h.runtimeProvider.createdSessions.single()
             assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), 0L, 1))
-            h.waitForWetFrames(2_560)
+            h.waitForWetFrames(512)
             val resetsAfterTrackA = session.resetCount.get()
 
             // Path A: duplicate configure() on same periodUid ("track-A") must NOT reset causal engine.
@@ -893,7 +907,7 @@ class SourceSeparationAudioSinkTest {
 
             // Feed track-B frames so writeCursor crosses track-A -> track-B boundary.
             assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), 10_000_000L, 1))
-            h.waitForWetFrames(6_656)
+            h.waitForWetFrames(4_608)
             assertTrue(h.sink.handleBuffer(makePcm16Buffer(2_048), 10_092_879L, 1))
 
             assertEquals("Same-format gapless must never reset causal engine", resetsAfterTrackA, session.resetCount.get())
@@ -907,12 +921,15 @@ class SourceSeparationAudioSinkTest {
             assertTrue("Offset must precede discontinuity", offsetIdx in 0 until discIdx)
             assertTrue("Discontinuity must precede same-format configure", discIdx in 0 until cfgBIdx)
 
-            // Duplicate configure on track-B preceded by a new offset must still forward the offset.
+            // Duplicate configure on track-B preceded by a new offset must still forward the offset
+            // once wet output crosses the boundary at frame 10,240 (needs 4th block: 16,384 - 3,584 = 12,800).
             h.sink.setOutputStreamOffsetUs(10_500_000L)
             h.sink.configure(cfgB)
             assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), 10_139_318L, 1))
-            h.waitForWetFrames(10_752)
-            assertTrue(h.sink.handleBuffer(makePcm16Buffer(1_024), 10_232_197L, 1))
+            h.waitForWetFrames(8_704)
+            assertTrue(h.sink.handleBuffer(makePcm16Buffer(2_048), 10_232_197L, 1))
+            h.waitForWetFrames(12_800)
+            assertTrue(h.sink.handleBuffer(makePcm16Buffer(1_024), 10_278_637L, 1))
             assertTrue("Duplicate configure must preserve preceding offset", 10_500_000L in h.inner.outputStreamOffsets)
 
             // Path C: cross-format gapless transition (44.1k 2ch -> 48k 6ch) drains track-B before configuring track-C.
@@ -999,7 +1016,7 @@ class SourceSeparationAudioSinkTest {
             h.sink.flush()
 
             assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), 0L, 1))
-            h.waitForWetFrames(2_560)
+            h.waitForWetFrames(512)
             assertTrue(h.sink.handleBuffer(makePcm16Buffer(2_048), 92_879L, 1))
             assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, h.sink.currentState)
 
@@ -1079,12 +1096,15 @@ class SourceSeparationAudioSinkTest {
             assertEquals(SourceSeparationAudioSink.SinkState.PRIME_DRY, h.sink.currentState)
             assertEquals(0, h.inner.flushCount)
 
-            // Once cold session finishes compiling, wet frames anchor at writeCursor (8192) and promote to RUN_WET.
+            // Once cold session finishes compiling, wet frames anchor at writeCursor (8192) and overtake
+            // PRIME_DRY writeCursor once block 2 finishes (8192 + 4608 = 12800 > 12288) to promote to RUN_WET.
             sessionGate.countDown()
             h.waitForSessionReady()
             assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), 278_639L, 1))
-            h.waitForWetFrames(8_192 + 2_560)
+            h.waitForWetFrames(8_192 + 512)
             assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), 371_519L, 1))
+            h.waitForWetFrames(8_192 + 4_608)
+            assertTrue(h.sink.handleBuffer(makePcm16Buffer(1_024), 464_399L, 1))
             assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, h.sink.currentState)
         } finally {
             sessionGate.countDown()
@@ -1193,7 +1213,7 @@ class SourceSeparationAudioSinkTest {
                 val ptsUs = SourceSeparationAudioSink.framesToDurationUs(fedFrames.toLong(), 44_100)
                 assertTrue(h.sink.handleBuffer(slicePcm16Buffer(allPcm, fedFrames, 4_096), ptsUs, 1))
                 fedFrames += 4_096
-                h.waitForWetFrames(maxOf(2_560, fedFrames - 2_048))
+                h.waitForWetFrames(maxOf(512, fedFrames - 3_584))
             }
             // One extra pump so wet frames up through ~14,848 frames are written into inner.
             assertTrue(
@@ -1270,7 +1290,7 @@ class SourceSeparationAudioSinkTest {
                 ),
             )
             // 5 full 4096-frame blocks (20,480) minus 1,536-frame WOLA delay yields 18,944 wet frames.
-            h.waitForWetFrames(18_944)
+            h.waitForWetFrames(16_896)
             assertTrue(
                 h.sink.handleBuffer(
                     slicePcm16Buffer(allPcm, fedFrames + 4_096, 1_024),
@@ -1418,7 +1438,7 @@ class SourceSeparationAudioSinkTest {
                     ),
                 )
                 fed += 4_096
-                h.waitForWetFrames(maxOf(2_560, fed - 2_048))
+                h.waitForWetFrames(maxOf(512, fed - 3_584))
             }
             assertTrue(
                 h.sink.handleBuffer(
@@ -1506,7 +1526,7 @@ class SourceSeparationAudioSinkTest {
                     ),
                 )
                 fed += 4_096
-                h1.waitForWetFrames(maxOf(2_560, fed - 2_048))
+                h1.waitForWetFrames(maxOf(512, fed - 3_584))
             }
             assertTrue(
                 h1.sink.handleBuffer(
@@ -1572,7 +1592,7 @@ class SourceSeparationAudioSinkTest {
                     ),
                 )
                 fed += 4_096
-                h2.waitForWetFrames(maxOf(2_560, fed - 2_048))
+                h2.waitForWetFrames(maxOf(512, fed - 3_584))
             }
             assertTrue(
                 h2.sink.handleBuffer(
@@ -1631,7 +1651,7 @@ class SourceSeparationAudioSinkTest {
                     ),
                 )
                 fed += 4_096
-                hTrim.waitForWetFrames(maxOf(2_560, fed - 2_048))
+                hTrim.waitForWetFrames(maxOf(512, fed - 3_584))
             }
             assertTrue(
                 hTrim.sink.handleBuffer(
@@ -1684,7 +1704,7 @@ class SourceSeparationAudioSinkTest {
                     ),
                 )
                 fed += 4_096
-                hSkip.waitForWetFrames(maxOf(2_560, fed - 2_048))
+                hSkip.waitForWetFrames(maxOf(512, fed - 3_584))
             }
             assertTrue(
                 hSkip.sink.handleBuffer(
@@ -1723,7 +1743,7 @@ class SourceSeparationAudioSinkTest {
                     ),
                 )
                 fed += 4_096
-                hBp.waitForWetFrames(maxOf(2_560, fed - 2_048))
+                hBp.waitForWetFrames(maxOf(512, fed - 3_584))
             }
             assertTrue(
                 hBp.sink.handleBuffer(
@@ -1782,7 +1802,7 @@ class SourceSeparationAudioSinkTest {
             hGap.sink.flush()
 
             assertTrue(hGap.sink.handleBuffer(slicePcm16Buffer(allPcm, 0, 4_096), 0L, 1))
-            hGap.waitForWetFrames(2_560)
+            hGap.waitForWetFrames(512)
 
             // Queue same-format gapless transition to Track B at PTS 10,000,000 us.
             hGap.sink.setOutputStreamOffsetUs(10_000_000L)
@@ -1790,9 +1810,9 @@ class SourceSeparationAudioSinkTest {
             hGap.sink.configure(pcmConfig("gap-B"))
 
             assertTrue(hGap.sink.handleBuffer(slicePcm16Buffer(allPcm, 4_096, 4_096), 10_000_000L, 1))
-            hGap.waitForWetFrames(6_656)
+            hGap.waitForWetFrames(4_608)
             assertTrue(hGap.sink.handleBuffer(slicePcm16Buffer(allPcm, 8_192, 4_096), 10_092_879L, 1))
-            hGap.waitForWetFrames(10_752)
+            hGap.waitForWetFrames(8_704)
             assertTrue(hGap.sink.handleBuffer(slicePcm16Buffer(allPcm, 12_288, 1_024), 10_185_758L, 1))
 
             val flushesBefore = hGap.inner.flushCount
@@ -1823,7 +1843,7 @@ class SourceSeparationAudioSinkTest {
                 assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), ptsUs, 1))
                 fedFrames += 4_096L
                 val completeBlocks = (fedFrames / 4_096L).toInt()
-                h.waitForWetFrames(completeBlocks * 4_096 - 1_536)
+                h.waitForWetFrames(completeBlocks * 4_096 - 3_584)
             }
 
             // Enter RUN_WET and feed enough audio (> 1.0 s replay tail) to simulate a large queued buffer.
@@ -1953,7 +1973,7 @@ class SourceSeparationAudioSinkTest {
             hRace.sink.flush()
 
             assertTrue(hRace.sink.handleBuffer(makePcm16Buffer(4_096), 0L, 1))
-            hRace.waitForWetFrames(2_560)
+            hRace.waitForWetFrames(512)
             assertTrue(hRace.sink.handleBuffer(makePcm16Buffer(2_048), 92_879L, 1))
             assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, hRace.sink.currentState)
 
@@ -1998,7 +2018,7 @@ class SourceSeparationAudioSinkTest {
 
             // Enter steady-state RUN_WET with initial wet frames.
             assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), 0L, 1))
-            h.waitForWetFrames(2_560)
+            h.waitForWetFrames(512)
             assertTrue(h.sink.handleBuffer(makePcm16Buffer(2_048), 92_879L, 1))
             assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, h.sink.currentState)
 
@@ -2069,7 +2089,7 @@ class SourceSeparationAudioSinkTest {
                 ),
             )
             fedFrames += tailFrames.toLong()
-            h.waitForWetFrames(5 * 4_096 - 1_536)
+            h.waitForWetFrames(5 * 4_096 - 3_584)
 
             // Before quiescence window elapses, WOLA + partial tail frames are still buffered.
             assertTrue(
@@ -2121,7 +2141,7 @@ class SourceSeparationAudioSinkTest {
                 val ptsUs = SourceSeparationAudioSink.framesToDurationUs(fedFrames, 44_100)
                 assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), ptsUs, 1))
                 fedFrames += 4_096L
-                h.waitForWetFrames((it + 1) * 4_096 - 1_536)
+                h.waitForWetFrames((it + 1) * 4_096 - 3_584)
             }
             assertTrue(
                 h.sink.handleBuffer(
@@ -2183,7 +2203,7 @@ class SourceSeparationAudioSinkTest {
                 assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), ptsUs, 1))
                 fedFrames += 4_096L
                 val completeBlocks = (fedFrames / 4_096L).toInt()
-                h.waitForWetFrames(completeBlocks * 4_096 - 1_536)
+                h.waitForWetFrames(completeBlocks * 4_096 - 3_584)
             }
 
             repeat(12) { feedAndWaitBlock() }
@@ -2259,7 +2279,7 @@ class SourceSeparationAudioSinkTest {
             h.sink.flush()
 
             assertTrue(h.sink.handleBuffer(makePcm16Buffer(4_096), 0L, 1))
-            h.waitForWetFrames(2_560)
+            h.waitForWetFrames(512)
             assertTrue(h.sink.handleBuffer(makePcm16Buffer(1_024), 92_879L, 1))
             assertEquals(SourceSeparationAudioSink.SinkState.RUN_WET, h.sink.currentState)
 
@@ -2325,7 +2345,7 @@ class SourceSeparationAudioSinkTest {
                     ),
                 )
                 fedFrames += 4_096L
-                h.waitForWetFrames((it + 1) * 4_096 - 1_536)
+                h.waitForWetFrames((it + 1) * 4_096 - 3_584)
             }
             assertTrue(
                 h.sink.handleBuffer(

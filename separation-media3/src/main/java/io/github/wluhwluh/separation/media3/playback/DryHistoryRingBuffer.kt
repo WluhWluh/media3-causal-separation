@@ -286,12 +286,10 @@ internal class DryHistoryRingBuffer {
     }
 
     companion object {
-        // Why 800 ms instead of 600 ms: hidden seek pre-roll discards frames until the logical
-        // target (~520 ms lead) but resampled streams need one extra source chunk of engine
-        // pipeline latency before the sixth engine block emits wet frames at the target: e.g. at
-        // 48 kHz, 7 * 4459 = 31,213 frames (~650 ms) must fit in the dry ring before the sink can
-        // switch to wet without leaking a dry fallback segment.
-        private const val DEFAULT_LEAD_WINDOW_MS = 800L
+        // Why 900 ms: hidden seek pre-roll discards frames until the logical target (~570 ms lead
+        // with L=4 lookahead) and resampled streams need one extra source chunk plus the 81.3 ms
+        // total model delay before wet frames emerge at the target without dry fallback.
+        private const val DEFAULT_LEAD_WINDOW_MS = 900L
         private const val MIN_LEAD_CAPACITY_FRAMES = 8_192
         private const val DEFAULT_REPLAY_TAIL_WINDOW_MS = 1_000L
         private const val MIN_REPLAY_TAIL_FRAMES = 44_100

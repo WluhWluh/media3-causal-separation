@@ -2570,10 +2570,10 @@ internal class SourceSeparationAudioSink(
                 !shouldThrottleSteadyWrite()
             ) {
                 // Only wait for the worker if submitted full blocks can still yield additional wet
-                // frames past the causal WOLA overlap-add delay. Remaining sub-block / WOLA tail
-                // frames cannot be separated without either a subsequent block or drainEos().
-                val wolaDelayFrames = DryHistoryRingBuffer.defaultHistoryFrames(format.sampleRateHz).toLong()
-                val expectedWetCeiling = (engineSubmittedCursor - wolaDelayFrames).coerceAtLeast(0L)
+                // frames past the causal WOLA + L=4 lookahead delay. Remaining sub-block / delay
+                // tail frames cannot be separated without either a subsequent block or drainEos().
+                val totalDelayFrames = totalDelayFramesForRate(format.sampleRateHz).toLong()
+                val expectedWetCeiling = (engineSubmittedCursor - totalDelayFrames).coerceAtLeast(0L)
                 val hasInFlightWorkerBlocks =
                     enginePreparedForGeneration &&
                         workerExecutor.isSessionReady &&
@@ -3505,6 +3505,7 @@ internal class SourceSeparationAudioSink(
         const val DEFAULT_EOS_HARD_TIMEOUT_MS: Long = 2_000L
         const val DEFAULT_PAUSED_REFILL_TARGET_US: Long = 500_000L
         private const val TARGET_LEAD_AT_44K_FRAMES: Int = BsLocoRgModelContract.BLOCK_SAMPLES * 2 // 8,192
+        private const val RESAMPLER_DELAY_MARGIN_FRAMES: Int = 128
         private const val MAX_OUT_CHUNK_FRAMES: Int = 2_048
         private const val MAX_ENCODER_DELAY_COMPENSATION_FRAMES: Int = 8_192
         private const val MAX_INNER_POS_AHEAD_TOLERANCE_US: Long = 50_000L
@@ -3553,6 +3554,17 @@ internal class SourceSeparationAudioSink(
                     sampleRateHz.toDouble() /
                     BsLocoRgModelContract.SAMPLE_RATE_HZ.toDouble(),
             ).toInt()
+        }
+
+        internal fun totalDelayFramesForRate(sampleRateHz: Int): Int {
+            if (sampleRateHz == BsLocoRgModelContract.SAMPLE_RATE_HZ) {
+                return BsLocoRgModelContract.TOTAL_DELAY_SAMPLES
+            }
+            return ceil(
+                BsLocoRgModelContract.TOTAL_DELAY_SAMPLES.toDouble() *
+                    sampleRateHz.toDouble() /
+                    BsLocoRgModelContract.SAMPLE_RATE_HZ.toDouble(),
+            ).toInt() + RESAMPLER_DELAY_MARGIN_FRAMES
         }
 
         internal fun framesToDurationUs(frames: Long, sampleRateHz: Int): Long {

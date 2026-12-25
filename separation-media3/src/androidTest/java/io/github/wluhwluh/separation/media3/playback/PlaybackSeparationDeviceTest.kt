@@ -851,7 +851,7 @@ class PlaybackSeparationDeviceTest {
     // -------------------------------------------------------------------------
 
     private fun testPinnedSpec() = PinnedReleaseModelSpec(
-        modelId = "bs-locorg-unified-200kT-custom-fp16",
+        modelId = "bs-locorg-la4-200kT-custom-fp16",
         contractId = BsLocoRgModelContract.CONTRACT_ID,
         releaseTag = OFFICIAL_TAG,
         assetFileName = TEST_MODEL_FILENAME,
@@ -1367,11 +1367,11 @@ class PlaybackSeparationDeviceTest {
 
     companion object {
         private const val TAG = "PlaybackSepDeviceTest"
-        private const val TEST_MODEL_FILENAME = "unified-200kT-p3-custom-fp16.tflite"
+        private const val TEST_MODEL_FILENAME = "bs-locorg-la4-200kT-custom-fp16.tflite"
         private const val OFFICIAL_URL =
-            "https://github.com/WluhWluh/bs-locorg/releases/download/v2.0.0/unified-200kT-p3-custom-fp16.tflite"
-        private const val OFFICIAL_TAG = "v2.0.0"
-        private const val OFFICIAL_SHA256 = "5e425ce25227182c5a51db4931dcaa87881146c2cb0bce77879b3881818f1a45"
-        private const val OFFICIAL_BYTE_SIZE = 2_649_928L
+            "https://github.com/WluhWluh/bss-tflite/releases/download/causal-bs-locorg-v2/bs-locorg-la4-200kT-custom-fp16.tflite"
+        private const val OFFICIAL_TAG = "causal-bs-locorg-v2"
+        private const val OFFICIAL_SHA256 = "858a2e44b312e84ac54f9bb912dfff82cd124a7908a0950bb0277886c8d664d9"
+        private const val OFFICIAL_BYTE_SIZE = 2_664_928L
     }
 }

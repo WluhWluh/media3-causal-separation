@@ -9,19 +9,19 @@ Headless, UI-agnostic, real-time causal vocal/accompaniment source separation li
 
 ## Model Source Policy (Host-Specified)
 
-This library freezes the **model I/O, custom-op, and DSP contract** (`causal-bs-locorg-v1`), **without hardcoding any default model download URL or SHA-256**. Host applications must explicitly supply a `PinnedReleaseModelSpec` (or pass `null` when supporting only custom URL / local file import).
+This library freezes the **model I/O, custom-op, and DSP contract** (`causal-bs-locorg-v2`, `L = 4` causal lookahead / `3,584`-sample `~81.27 ms` algorithmic delay), **without hardcoding any default model download URL or SHA-256**. Host applications must explicitly supply a `PinnedReleaseModelSpec` (or pass `null` when supporting only custom URL / local file import).
 
-Models must be exported with `--runtime-preset custom` (containing single-partition `BsLocoRGMinGruScan` and `BsLocoRGRope` ops), for example:
+Models must be exported with `--runtime-preset custom` (containing single-partition `BsLocoRGMinGruScan` and `BsLocoRGRope` ops and FlatBuffer `Model.description` matching `causal-bs-locorg-v2;la=4`), for example:
 
 ```kotlin
 val modelSpec = PinnedReleaseModelSpec(
-    modelId = "unified-200kT-p3-custom-fp16",
+    modelId = "bs-locorg-la4-200kT-custom-fp16",
     contractId = BsLocoRgModelContract.CONTRACT_ID,
-    releaseTag = "v2.0.0",
-    assetFileName = "unified-200kT-p3-custom-fp16.tflite",
-    primaryUrl = "https://example.com/releases/download/v2.0.0/unified-200kT-p3-custom-fp16.tflite",
-    expectedByteSize = 2_649_928L,
-    expectedSha256 = "5e425ce25227182c5a51db4931dcaa87881146c2cb0bce77879b3881818f1a45",
+    releaseTag = "causal-bs-locorg-v2",
+    assetFileName = "bs-locorg-la4-200kT-custom-fp16.tflite",
+    primaryUrl = "https://github.com/WluhWluh/bss-tflite/releases/download/causal-bs-locorg-v2/bs-locorg-la4-200kT-custom-fp16.tflite",
+    expectedByteSize = 2_664_928L,
+    expectedSha256 = "858a2e44b312e84ac54f9bb912dfff82cd124a7908a0950bb0277886c8d664d9",
 )
 ```
 

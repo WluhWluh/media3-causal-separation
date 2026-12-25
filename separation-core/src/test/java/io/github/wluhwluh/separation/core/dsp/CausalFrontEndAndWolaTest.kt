@@ -71,12 +71,12 @@ class CausalFrontEndAndWolaTest {
 
     @Test
     fun `front end matches Phase 0 PyTorch golden fixtures for block 0 and silence`() {
-        val mix44k = loadGoldenFloats("golden-v1/stream44k_mix_stereo.f32")
-        val refPacked = loadGoldenFloats("golden-v1/stream44k_b0_packed_norm.f32")
-        val refSt = loadGoldenFloats("golden-v1/stream44k_b0_s_t.f32")
-        val refEnv = loadGoldenFloats("golden-v1/stream44k_b0_env_band.f32")
-        val refSilPacked = loadGoldenFloats("golden-v1/silence_b0_packed_norm.f32")
-        val refSilEnv = loadGoldenFloats("golden-v1/silence_b0_env_band.f32")
+        val mix44k = loadGoldenFloats("golden-v2/stream44k_mix_stereo.f32")
+        val refPacked = loadGoldenFloats("golden-v2/stream44k_b0_packed_norm.f32")
+        val refSt = loadGoldenFloats("golden-v2/stream44k_b0_s_t.f32")
+        val refEnv = loadGoldenFloats("golden-v2/stream44k_b0_env_band.f32")
+        val refSilPacked = loadGoldenFloats("golden-v2/silence_b0_packed_norm.f32")
+        val refSilEnv = loadGoldenFloats("golden-v2/silence_b0_env_band.f32")
 
         val fe = BsLocoRgFrontEnd()
         val delay = BsLocoRgFrontEnd.WOLA_DELAY_SAMPLES

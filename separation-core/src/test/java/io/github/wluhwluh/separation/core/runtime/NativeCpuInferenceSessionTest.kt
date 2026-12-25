@@ -40,7 +40,7 @@ class NativeCpuInferenceSessionTest {
     ) : BsLocoRgNativeBridge {
         private class SlotState(
             var acc: Float = 0f,
-            val delayBuf: FloatArray = FloatArray(BsLocoRgModelContract.WOLA_DELAY_SAMPLES * 2),
+            val delayBuf: FloatArray = FloatArray(BsLocoRgModelContract.TOTAL_DELAY_SAMPLES * 2),
         )
 
         var createCalls = 0
@@ -348,7 +348,7 @@ class NativeCpuInferenceSessionTest {
 
     @Test
     fun `runtime provider applies default and explicit thread counts`() = runBlocking {
-        val modelFile = writeValidModel(cacheShape = intArrayOf(1, 147_840))
+        val modelFile = writeValidModel(cacheShape = intArrayOf(1, 189_184))
         val bridge = FakeNativeBridge()
         val provider = NativeCpuRuntimeProvider(
             nativeBridge = bridge,
@@ -418,6 +418,25 @@ class NativeCpuInferenceSessionTest {
             NativeCpuInferenceSession.create(officialPresetFile, 2, bridge)
         }
         assertEquals(SessionCreationFailureReason.MODEL_CONTRACT_MISMATCH, officialError.reason)
+
+        // Legacy L=0 causal-bs-locorg-v1 custom-preset model rejected before JNI create.
+        val legacyLa0File = writeModel(
+            inputShapes = listOf(
+                BsLocoRgModelContract.INPUT_PACKED_SHAPE,
+                BsLocoRgModelContract.INPUT_ENV_SHAPE,
+                intArrayOf(1, 147_840),
+            ),
+            outputShapes = listOf(
+                BsLocoRgModelContract.OUTPUT_VOCAL_SHAPE,
+                intArrayOf(1, 147_840),
+            ),
+            includeCustomOps = true,
+            description = "MLIR Converted.",
+        )
+        val la0Error = assertThrowsSessionCreation {
+            NativeCpuInferenceSession.create(legacyLa0File, 2, bridge)
+        }
+        assertEquals(SessionCreationFailureReason.MODEL_CONTRACT_MISMATCH, la0Error.reason)
         assertEquals("Native create must not be invoked after preflight failure", 0, bridge.createCalls)
     }
 
@@ -463,7 +482,7 @@ class NativeCpuInferenceSessionTest {
         assertEquals(25, session.executionPlanNodes())
         assertTrue(session.isFp16InferenceActive())
         assertEquals(1_280, session.envFloatCount())
-        assertEquals(147_840, session.cacheFloatCount())
+        assertEquals(189_184, session.cacheFloatCount())
 
         session.configurePairCount(6)
         assertEquals(6, session.activePairCount)
@@ -724,8 +743,9 @@ class NativeCpuInferenceSessionTest {
         inputShapes: List<IntArray>,
         outputShapes: List<IntArray>,
         includeCustomOps: Boolean,
+        description: String? = BsLocoRgModelContract.REQUIRED_MODEL_DESCRIPTION,
     ): File {
-        val bytes = MinimalTfliteBuilder(inputShapes, outputShapes, includeCustomOps).build()
+        val bytes = MinimalTfliteBuilder(inputShapes, outputShapes, includeCustomOps, description).build()
         return File(testDir, "model-${System.nanoTime()}.tflite").apply { writeBytes(bytes) }
     }
 
@@ -733,6 +753,7 @@ class NativeCpuInferenceSessionTest {
         private val inputShapes: List<IntArray>,
         private val outputShapes: List<IntArray>,
         private val includeCustomOps: Boolean,
+        private val description: String?,
     ) {
         private val bytes = ByteArray(8192)
         private var position = 8
@@ -743,12 +764,16 @@ class NativeCpuInferenceSessionTest {
             bytes[6] = 'L'.code.toByte()
             bytes[7] = '3'.code.toByte()
 
-            val model = table(intArrayOf(0, 4, 8), objectSize = 12)
+            val hasDesc = description != null
+            val model = table(intArrayOf(0, 4, 8, if (hasDesc) 12 else 0), objectSize = 16)
             val opCount = if (includeCustomOps) 3 else 1
             val opCodes = offsetVector(opCount)
             val subgraphs = offsetVector(1)
             putOffset(model + 4, opCodes.start)
             putOffset(model + 8, subgraphs.start)
+            if (hasDesc) {
+                putOffset(model + 12, writeString(description!!))
+            }
             putInt(0, model)
 
             // Operator 0: ADD (builtin code 0)

@@ -7,7 +7,7 @@ import kotlin.math.sqrt
 
 /**
  * Pure-Kotlin FP32 causal STFT + unit-RMS (`s_t`) + `lr_rel` BS40 transient-envelope front end
- * matching `causal-bs-locorg-v1` (and C++ `bs_locorg_dsp.cpp`).
+ * matching `causal-bs-locorg-v2` (and C++ `bs_locorg_dsp.cpp`).
  *
  * Used by the JVM reference path in desktop unit tests; Android production runs directly through
  * the C++ NEON/SSE2 implementation inside `libbs_locorg_cpu.so`.

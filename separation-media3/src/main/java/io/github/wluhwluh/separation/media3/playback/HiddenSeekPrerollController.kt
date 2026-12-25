@@ -109,12 +109,12 @@ internal class HiddenSeekPrerollController {
     }
 
     companion object {
-        // 3 full model blocks + the WOLA analysis-history delay at the canonical 44.1 kHz rate.
+        // 3 full model blocks + the WOLA + L=4 lookahead delay at the canonical 44.1 kHz rate.
         const val MODEL_PREROLL_FRAMES_44K: Int =
-            BsLocoRgModelContract.BLOCK_SAMPLES * 3 + BsLocoRgModelContract.WOLA_DELAY_SAMPLES
+            BsLocoRgModelContract.BLOCK_SAMPLES * 3 + BsLocoRgModelContract.TOTAL_DELAY_SAMPLES
 
-        // 13,824 samples @ 44.1 kHz is 313.33 ms, rounded up to whole milliseconds.
-        const val MIN_TARGET_POSITION_MS: Long = 314L
+        // 15,872 samples @ 44.1 kHz is 359.91 ms, rounded up to whole milliseconds.
+        const val MIN_TARGET_POSITION_MS: Long = 360L
 
         private val REQUIRED_PREROLL_US: Long =
             (MODEL_PREROLL_FRAMES_44K.toLong() * 1_000_000L + 44_099L) / 44_100L
@@ -122,12 +122,12 @@ internal class HiddenSeekPrerollController {
         private const val MAX_TRACKED_FRAME_DURATION_US: Long = 500_000L
         private const val MAX_TRACKED_TRACKS: Int = 32
 
-        // Why 520 ms for the first seek on a track rather than the bare ~314 ms model pre-roll:
+        // Why 570 ms for the first seek on a track rather than the bare ~360 ms model pre-roll:
         // ExoPlayer/Media3 seeks to the next whole codec frame at or after the raw target (FLAC
         // blocks can be up to 4608 samples ≈105 ms, or rarely 8192 ≈186 ms), and the renderer only
         // delivers complete buffers. Without a measured frame duration the extra headroom
-        // guarantees >= 13,824 pre-roll frames. Subsequent seeks use the observed frame duration
-        // to trim this down while staying below the 800 ms dry-ring lead capacity.
-        const val RAW_SEEK_OFFSET_MS: Long = 520L
+        // guarantees >= 15,872 pre-roll frames. Subsequent seeks use the observed frame duration
+        // to trim this down while staying below the 900 ms dry-ring lead capacity.
+        const val RAW_SEEK_OFFSET_MS: Long = 570L
     }
 }

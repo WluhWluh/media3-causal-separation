@@ -116,8 +116,22 @@ object TfliteFlatBufferContractInspector {
             }
 
             inspectOperatorCodes(rootTable)?.let { return it }
+            inspectModelDescription(rootTable)?.let { return it }
 
             return TfliteModelCheckResult.Compatible
+        }
+
+        private fun inspectModelDescription(rootTable: Int): TfliteModelCheckResult.ContractMismatch? {
+            // TFLite schema.fbs root `Model` table:
+            // field 0 = version, field 1 = operator_codes, field 2 = subgraphs, field 3 = description.
+            val description = readStringField(rootTable, 3)
+            if (description == null || !description.contains(BsLocoRgModelContract.REQUIRED_MODEL_DESCRIPTION)) {
+                return TfliteModelCheckResult.ContractMismatch(
+                    "Model.description must contain '${BsLocoRgModelContract.REQUIRED_MODEL_DESCRIPTION}', " +
+                        "found '${description ?: "<empty>"}' (legacy L=0 causal-bs-locorg-v1 models are incompatible)",
+                )
+            }
+            return null
         }
 
         private fun inspectOperatorCodes(rootTable: Int): TfliteModelCheckResult.ContractMismatch? {

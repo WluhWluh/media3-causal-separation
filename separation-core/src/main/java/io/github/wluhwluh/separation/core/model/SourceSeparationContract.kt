@@ -19,27 +19,33 @@ data class PinnedReleaseModelSpec(
 )
 
 /**
- * Frozen I/O, operator, and streaming DSP contract constants for `causal-bs-locorg-v1` models
- * exported with `--runtime-preset custom` for `bs-locorg-cpu-runtime`.
+ * Frozen I/O, operator, and streaming DSP contract constants for `causal-bs-locorg-v2` (`L = 4`
+ * lookahead) models exported with `--runtime-preset custom` for `bs-locorg-cpu-runtime`.
  */
 object BsLocoRgModelContract {
     /** Human-readable key identifying the streaming model contract family. */
-    const val CONTRACT_KEY = "causal-bs-locorg-v1"
+    const val CONTRACT_KEY = "causal-bs-locorg-v2"
 
-    /** Canonical SHA-256 identifier from the authoritative `contract_v1.json`. */
-    const val CONTRACT_ID = "4ec0cd5dafe8ec00c7fdd5172232aff15931962b94fef4bc8adf0c598913283d"
+    /** Canonical SHA-256 identifier from the authoritative `contract_v2.json`. */
+    const val CONTRACT_ID = "6f4866b762361211f919a93a8930eacb32eccac66fcb8d6ddcebebfe7f35a6fb"
+
+    /** Required substring in the TFLite FlatBuffer root `Model.description` field. */
+    const val REQUIRED_MODEL_DESCRIPTION = "causal-bs-locorg-v2;la=4"
 
     const val SAMPLE_RATE_HZ = 44_100
     const val CHANNELS_PER_PAIR = 2
     const val FFT_SIZE = 2_048
     const val HOP_SIZE = 512
     const val FRAMES_PER_BLOCK = 8
-    const val BLOCK_SAMPLES = HOP_SIZE * FRAMES_PER_BLOCK // 4,096 samples (~92.88 ms)
-    const val WOLA_DELAY_SAMPLES = FFT_SIZE - HOP_SIZE   // 1,536 samples (~34.83 ms)
-    const val BINS = FFT_SIZE / 2                        // 1,024 (Nyquist excluded)
+    const val BLOCK_SAMPLES = HOP_SIZE * FRAMES_PER_BLOCK                // 4,096 samples (~92.88 ms)
+    const val WOLA_DELAY_SAMPLES = FFT_SIZE - HOP_SIZE                   // 1,536 samples (~34.83 ms)
+    const val LOOKAHEAD_FRAMES = 4                                       // causal-bs-locorg-v2
+    const val LOOKAHEAD_DELAY_SAMPLES = LOOKAHEAD_FRAMES * HOP_SIZE      // 2,048 samples (~46.44 ms)
+    const val TOTAL_DELAY_SAMPLES = WOLA_DELAY_SAMPLES + LOOKAHEAD_DELAY_SAMPLES // 3,584 samples (~81.27 ms)
+    const val BINS = FFT_SIZE / 2                                        // 1,024 (Nyquist excluded)
     const val SHORT_N_FFT = 256
-    const val SHORT_BINS = SHORT_N_FFT / 2               // 128
-    const val ENV_BANDS = 40                             // BS40_VOCAL_ZONES
+    const val SHORT_BINS = SHORT_N_FFT / 2                               // 128
+    const val ENV_BANDS = 40                                             // BS40_VOCAL_ZONES
 
     /** Epsilon for FP32 per-frame unit-RMS I/O scaling (`s_t`). */
     const val UNIT_RMS_EPS = 1e-12
@@ -53,8 +59,8 @@ object BsLocoRgModelContract {
     /** BS40_VOCAL_ZONES band counts (exact sum = 40 env bands). */
     val BAND_POSITIONS = intArrayOf(12, 8, 6, 5, 4, 3, 1, 1)
 
-    /** Default flat recurrent cache length for `Unified 200kT` (`l4g_fp16safe_v2`). */
-    const val CACHE_FLOAT_COUNT = 147_840
+    /** Default flat recurrent cache length for `Flagship LA4+SS+FO 200kT`. */
+    const val CACHE_FLOAT_COUNT = 189_184
     const val MAX_CACHE_FLOAT_COUNT = 16 * 1024 * 1024   // 64 MiB per slot
 
     const val INPUT_COUNT = 3

@@ -48,6 +48,9 @@ class CausalStreamingSeparationEngineTest {
             private set
 
         private val perPairCallCount = IntArray(24)
+        private val lookaheadFloats = CausalStreamingSeparationEngine.LOOKAHEAD_FRAMES * BsLocoRgFrontEnd.BINS * 4
+        private val perPairPackedRing = Array(24) { FloatArray(lookaheadFloats) }
+        private val alignedScratch = FloatArray(CausalStreamingSeparationEngine.FRAMES_PER_BLOCK * BsLocoRgFrontEnd.BINS * 4)
         var injectNonFinitePair: Int = -1
         var injectNonFiniteCallIndex: Int = -1
         var injectNonFiniteValue: Float = Float.NaN
@@ -56,6 +59,7 @@ class CausalStreamingSeparationEngineTest {
         override fun configurePairCount(pairCount: Int) {
             activePairCount = pairCount
             configurePairCountHistory.add(pairCount)
+            perPairPackedRing.forEach { it.fill(0.0f) }
         }
 
         override fun ensurePairCapacity(minPairCount: Int) {
@@ -77,8 +81,14 @@ class CausalStreamingSeparationEngineTest {
             val callIdx = perPairCallCount[pairIndex]++
             totalRunPairCalls++
 
+            val ring = perPairPackedRing[pairIndex]
+            val keepFloats = alignedScratch.size - lookaheadFloats
+            System.arraycopy(ring, 0, alignedScratch, 0, lookaheadFloats)
+            System.arraycopy(packedInput, 0, alignedScratch, lookaheadFloats, keepFloats)
+            System.arraycopy(packedInput, keepFloats, ring, 0, lookaheadFloats)
+
             if (pairIndex == injectNonFinitePair && callIdx == injectNonFiniteCallIndex) {
-                packedInput.copyInto(vocalOutput, 0, 0, vocalOutput.size)
+                alignedScratch.copyInto(vocalOutput, 0, 0, vocalOutput.size)
                 vocalOutput[1234] = injectNonFiniteValue
                 return
             }
@@ -86,11 +96,11 @@ class CausalStreamingSeparationEngineTest {
             when (mode) {
                 FakeMode.HALF_VOCAL -> {
                     for (i in vocalOutput.indices) {
-                        vocalOutput[i] = packedInput[i] * 0.5f
+                        vocalOutput[i] = alignedScratch[i] * 0.5f
                     }
                 }
                 FakeMode.FULL_VOCAL -> {
-                    System.arraycopy(packedInput, 0, vocalOutput, 0, vocalOutput.size)
+                    System.arraycopy(alignedScratch, 0, vocalOutput, 0, vocalOutput.size)
                 }
                 FakeMode.LOW_BAND_VOCAL -> {
                     // Keep bins [0, 200) (< ~4.3 kHz at 44.1 kHz) as vocal; zero higher bins.
@@ -100,7 +110,7 @@ class CausalStreamingSeparationEngineTest {
                     for (t in 0 until frames) {
                         val frameBase = t * bins * 4
                         val copyFloats = cutoffBin * 4
-                        System.arraycopy(packedInput, frameBase, vocalOutput, frameBase, copyFloats)
+                        System.arraycopy(alignedScratch, frameBase, vocalOutput, frameBase, copyFloats)
                         vocalOutput.fill(0.0f, frameBase + copyFloats, frameBase + bins * 4)
                     }
                 }
@@ -109,11 +119,13 @@ class CausalStreamingSeparationEngineTest {
 
         override fun resetPairCache(pairIndex: Int) {
             resetPairCacheCalls.add(pairIndex)
+            perPairPackedRing[pairIndex].fill(0.0f)
         }
 
         override fun resetCaches() {
             resetCachesCount++
             perPairCallCount.fill(0)
+            perPairPackedRing.forEach { it.fill(0.0f) }
         }
 
         override fun close() {
@@ -183,12 +195,12 @@ class CausalStreamingSeparationEngineTest {
         val equivarianceSnr = snrDb(vM40Scaled, v0)
         assertTrue("Expected -40 dB scale equivariance SNR > 105 dB, got $equivarianceSnr dB", equivarianceSnr > 105.0)
 
-        // 2. Phase 0 PyTorch golden 44.1 kHz 6-block replay (verifying full STFT + s_t + WOLA + residual).
-        val mix44k = loadGoldenFloats("golden-v1/stream44k_mix_stereo.f32")
-        val allVocalCore = loadGoldenFloats("golden-v1/stream44k_all_vocal_core.f32")
-        val refVocalPcm = loadGoldenFloats("golden-v1/stream44k_vocal_pcm.f32")
-        val refAccompPcm = loadGoldenFloats("golden-v1/stream44k_accomp_pcm.f32")
-        val refM40VocalPcm = loadGoldenFloats("golden-v1/stream44k_minus40db_vocal_pcm.f32")
+        // 2. Phase 0 PyTorch golden 44.1 kHz 6-block replay (verifying full STFT + s_ring + WOLA + residual).
+        val mix44k = loadGoldenFloats("golden-v2/stream44k_mix_stereo.f32")
+        val allVocalCore = loadGoldenFloats("golden-v2/stream44k_all_vocal_core.f32")
+        val refVocalPcm = loadGoldenFloats("golden-v2/stream44k_vocal_pcm.f32")
+        val refAccompPcm = loadGoldenFloats("golden-v2/stream44k_accomp_pcm.f32")
+        val refM40VocalPcm = loadGoldenFloats("golden-v2/stream44k_minus40db_vocal_pcm.f32")
 
         val blockSpecFloats = 8 * BsLocoRgFrontEnd.BINS * 4
         var blockCursor = 0
@@ -217,8 +229,8 @@ class CausalStreamingSeparationEngineTest {
         val goldenCol = StemCollector(2)
         val totalFrames = mix44k.size / 2
         assertTrue(goldenEngine.process(mix44k, totalFrames, onOutput = goldenCol))
-        // The 6 real blocks emit exactly 24,576 - 1,536 = 23,040 aligned frames depending solely on blocks 0..5.
-        val realAlignedFrames = totalFrames - CausalStreamingSeparationEngine.WOLA_DELAY_SAMPLES
+        // The 6 real blocks emit exactly 24,576 - 3,584 = 20,992 aligned frames depending solely on blocks 0..5.
+        val realAlignedFrames = totalFrames - CausalStreamingSeparationEngine.TOTAL_DELAY_SAMPLES
         assertEquals(realAlignedFrames, goldenCol.totalFrames)
         val realAlignedFloats = realAlignedFrames * 2
         val vocalGoldenSnr = snrDb(goldenCol.vocalArray(), refVocalPcm.copyOf(realAlignedFloats))

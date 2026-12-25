@@ -84,8 +84,8 @@ class NativeCpuRuntimeDeviceSmokeTest {
             val failure = failedSession.exceptionOrNull() as? SessionCreationException
             assertEquals(SessionCreationFailureReason.INVALID_TFLITE_FORMAT, failure?.reason)
 
-            // Verify real legacy v2 and official-preset BS-LocoRG models are rejected cleanly on device.
-            for (rejectedName in listOf(LEGACY_V2_FILE_NAME, OFFICIAL_PRESET_FILE_NAME)) {
+            // Verify real legacy v2, legacy v1 (L=0), and official-preset BS-LocoRG models are rejected cleanly on device.
+            for (rejectedName in listOf(LEGACY_V2_FILE_NAME, LEGACY_V1_LA0_FILE_NAME, OFFICIAL_PRESET_FILE_NAME)) {
                 val stagedRejected = File(targetContext.cacheDir, rejectedName)
                 if (stagedRejected.isFile) {
                     val rejectedSession = provider.createSession(stagedRejected)
@@ -96,6 +96,12 @@ class NativeCpuRuntimeDeviceSmokeTest {
                         SessionCreationFailureReason.MODEL_CONTRACT_MISMATCH,
                         rejErr?.reason,
                     )
+                    if (rejectedName == LEGACY_V1_LA0_FILE_NAME) {
+                        assertTrue(
+                            "Expected Model.description rejection for $rejectedName, got: ${rejErr?.message}",
+                            rejErr?.message?.contains("Model.description") == true,
+                        )
+                    }
                     Log.i(TAG, "[${currentProcessAbi()}] Preflight cleanly rejected $rejectedName: ${rejErr?.message}")
                 }
             }
@@ -190,20 +196,21 @@ class NativeCpuRuntimeDeviceSmokeTest {
 
     companion object {
         private const val TAG = "NativeCpuSmokeTest"
-        private const val FP32_FILE_NAME = "unified-200kT-p3-custom-fp32.tflite"
-        private const val FP32_BYTE_SIZE = 5_085_528L
-        private const val FP32_SHA256 = "4842765d354cff516120e6c5a9986ec91cbb7f98129177557527d2cca006d71d"
+        private const val FP32_FILE_NAME = "bs-locorg-la4-200kT-custom-fp32.tflite"
+        private const val FP32_BYTE_SIZE = 5_110_828L
+        private const val FP32_SHA256 = "202eade17f2cc28ff44ecdbbe0d24dafa908288c3e7e84a32aa0d6d4cc78e515"
         private const val LEGACY_V2_FILE_NAME = "pool539-200k-fp16.tflite"
-        private const val OFFICIAL_PRESET_FILE_NAME = "unified-200kT-official-fp16.tflite"
+        private const val LEGACY_V1_LA0_FILE_NAME = "unified-200kT-p3-custom-fp16.tflite"
+        private const val OFFICIAL_PRESET_FILE_NAME = "bs-locorg-la4-200kT-official-fp16.tflite"
 
         private val TEST_OFFICIAL_SPEC = PinnedReleaseModelSpec(
-            modelId = "bs-locorg-unified-200kT-custom-fp16",
+            modelId = "bs-locorg-la4-200kT-custom-fp16",
             contractId = BsLocoRgModelContract.CONTRACT_ID,
-            releaseTag = "v2.0.0",
-            assetFileName = "unified-200kT-p3-custom-fp16.tflite",
-            primaryUrl = "https://github.com/WluhWluh/bs-locorg/releases/download/v2.0.0/unified-200kT-p3-custom-fp16.tflite",
-            expectedByteSize = 2_649_928L,
-            expectedSha256 = "5e425ce25227182c5a51db4931dcaa87881146c2cb0bce77879b3881818f1a45",
+            releaseTag = "causal-bs-locorg-v2",
+            assetFileName = "bs-locorg-la4-200kT-custom-fp16.tflite",
+            primaryUrl = "https://github.com/WluhWluh/bss-tflite/releases/download/causal-bs-locorg-v2/bs-locorg-la4-200kT-custom-fp16.tflite",
+            expectedByteSize = 2_664_928L,
+            expectedSha256 = "858a2e44b312e84ac54f9bb912dfff82cd124a7908a0950bb0277886c8d664d9",
         )
     }
 }

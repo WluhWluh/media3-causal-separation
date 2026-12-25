@@ -55,8 +55,8 @@ class PolyphaseSincResamplerTest {
         assertFalse(nonRational.isExactRational)
 
         // Exact parity against Phase 0 golden 48 kHz -> 44.1 kHz fixture.
-        val mix48k = loadGoldenFloats("golden-v1/stream48k_mix_stereo.f32")
-        val refDown44k = loadGoldenFloats("golden-v1/stream48k_down44k_stereo.f32")
+        val mix48k = loadGoldenFloats("golden-v2/stream48k_mix_stereo.f32")
+        val refDown44k = loadGoldenFloats("golden-v2/stream48k_down44k_stereo.f32")
         val actualDown44k = resampleChunked(48_000, 44_100, 2, mix48k, intArrayOf(1_024, 4_096))
         assertEquals(refDown44k.size, actualDown44k.size)
         val snr = snrDb(refDown44k, actualDown44k)

@@ -400,21 +400,24 @@ class CausalSeparationEngineDeviceTest {
     ): FloatArray {
         val out = FloatArray(totalFrames * channelCount)
         val sr = sampleRateHz.toDouble()
+        var phase = 0.0
         for (f in 0 until totalFrames) {
             val t = f / sr
-            val env = 0.65 + 0.35 * sin(2.0 * PI * 3.5 * t)
-            // Harmonic vocal-like core (220/440/880/1320/2200 Hz) + accompaniment bed (110/3300 Hz).
+            // Vibrato + pitch-glide harmonic vocal proxy (matching golden-v2) so Flagship LA4+SS+FO
+            // cleanly activates vocal separation rather than rejecting a static organ-like sine chord.
+            val f0 = 260.0 + 90.0 * sin(2.0 * PI * 1.7 * t) + 12.0 * sin(2.0 * PI * 5.8 * t)
+            phase += 2.0 * PI * f0 / sr
+            val env = 0.65 + 0.35 * sin(2.0 * PI * 2.4 * t + 0.3)
             val vocalCore = (
-                0.22 * sin(2.0 * PI * 220.0 * t) +
-                    0.18 * sin(2.0 * PI * 440.0 * t) +
-                    0.12 * sin(2.0 * PI * 880.0 * t) +
-                    0.08 * sin(2.0 * PI * 1_320.0 * t) +
-                    0.05 * sin(2.0 * PI * 2_200.0 * t)
+                0.22 * sin(phase) +
+                    0.16 * sin(2.0 * phase + 0.4) +
+                    0.11 * sin(3.0 * phase + 1.1) +
+                    0.06 * sin(5.0 * phase + 2.0)
                 ) * env
             val base = f * channelCount
             for (c in 0 until channelCount) {
-                val chTone = 0.12 * sin(2.0 * PI * (60.0 + c * 75.0) * t)
-                out[base + c] = (vocalCore * (0.85 - 0.03 * (c % 5)) + chTone).toFloat()
+                val chTone = 0.12 * sin(2.0 * PI * (82.4 + c * 75.0) * t)
+                out[base + c] = (vocalCore * (0.92 + 0.04 * (c % 5)) + chTone).toFloat()
             }
         }
         return out
@@ -435,13 +438,13 @@ class CausalSeparationEngineDeviceTest {
         private const val TAG = "CausalSepDeviceTest"
 
         private val TEST_OFFICIAL_SPEC = PinnedReleaseModelSpec(
-            modelId = "bs-locorg-unified-200kT-custom-fp16",
+            modelId = "bs-locorg-la4-200kT-custom-fp16",
             contractId = BsLocoRgModelContract.CONTRACT_ID,
-            releaseTag = "v2.0.0",
-            assetFileName = "unified-200kT-p3-custom-fp16.tflite",
-            primaryUrl = "https://github.com/WluhWluh/bs-locorg/releases/download/v2.0.0/unified-200kT-p3-custom-fp16.tflite",
-            expectedByteSize = 2_649_928L,
-            expectedSha256 = "5e425ce25227182c5a51db4931dcaa87881146c2cb0bce77879b3881818f1a45",
+            releaseTag = "causal-bs-locorg-v2",
+            assetFileName = "bs-locorg-la4-200kT-custom-fp16.tflite",
+            primaryUrl = "https://github.com/WluhWluh/bss-tflite/releases/download/causal-bs-locorg-v2/bs-locorg-la4-200kT-custom-fp16.tflite",
+            expectedByteSize = 2_664_928L,
+            expectedSha256 = "858a2e44b312e84ac54f9bb912dfff82cd124a7908a0950bb0277886c8d664d9",
         )
     }
 }

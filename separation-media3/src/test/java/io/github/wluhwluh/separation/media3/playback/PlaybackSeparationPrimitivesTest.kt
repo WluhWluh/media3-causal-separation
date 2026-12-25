@@ -881,22 +881,22 @@ class PlaybackSeparationPrimitivesTest {
     fun hiddenSeekPrerollControllerAdaptsOffsetPerTrackAndManagesTokens() {
         val controller = HiddenSeekPrerollController()
 
-        assertNull("Targets inside the model pre-roll window must not arm", controller.arm(313L, "trackA"))
+        assertNull("Targets inside the model pre-roll window must not arm", controller.arm(359L, "trackA"))
         assertFalse(controller.isDisplayActive())
 
         val first = controller.arm(10_000L, "trackA")
         assertNotNull(first)
-        assertEquals(9_480L, first!!.rawSeekTargetMs)
+        assertEquals(9_430L, first!!.rawSeekTargetMs)
         assertEquals(10_000_000L, first.targetPositionUs)
         assertTrue(controller.isDisplayActive())
         assertEquals(first, controller.takeForFlush())
         assertTrue(controller.isPending(first.token))
 
-        // 4608 frames @ 44.1 kHz => 104.49 ms observed codec frame; adaptive offset = ceil(313.333 + 104.49 + 8) = 426 ms.
+        // 4608 frames @ 44.1 kHz => 104.49 ms observed codec frame; adaptive offset = ceil(359.910 + 104.49 + 8) = 473 ms.
         controller.noteObservedFrameDuration("trackA", 104_490L)
         val second = controller.arm(10_000L, "trackA")
         assertNotNull(second)
-        assertEquals(9_574L, second!!.rawSeekTargetMs)
+        assertEquals(9_527L, second!!.rawSeekTargetMs)
         assertTrue(second.token > first.token)
 
         controller.finish(first.token)
@@ -905,9 +905,9 @@ class PlaybackSeparationPrimitivesTest {
         controller.markDisplayCompleted(second.token)
         assertFalse(controller.isDisplayActive())
 
-        // Unknown tracks keep the conservative 520 ms offset; near-start targets clamp at zero.
+        // Unknown tracks keep the conservative 570 ms offset; near-start targets clamp at zero.
         val unknown = controller.arm(1_000L, "trackB")
-        assertEquals(480L, unknown!!.rawSeekTargetMs)
+        assertEquals(430L, unknown!!.rawSeekTargetMs)
         val nearStart = controller.arm(400L, null)
         assertEquals(0L, nearStart!!.rawSeekTargetMs)
 

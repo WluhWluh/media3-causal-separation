@@ -10,25 +10,32 @@ import org.junit.Test
 class SourceSeparationModelContractTest {
 
     @Test
-    fun `frozen causal-bs-locorg-v1 contract constants and host-provided pinned spec preserve alignment`() {
+    fun `frozen causal-bs-locorg-v2 contract constants and host-provided pinned spec preserve alignment`() {
         assertEquals(
-            "causal-bs-locorg-v1",
+            "causal-bs-locorg-v2",
             BsLocoRgModelContract.CONTRACT_KEY,
         )
         assertEquals(
-            "4ec0cd5dafe8ec00c7fdd5172232aff15931962b94fef4bc8adf0c598913283d",
+            "6f4866b762361211f919a93a8930eacb32eccac66fcb8d6ddcebebfe7f35a6fb",
             BsLocoRgModelContract.CONTRACT_ID,
+        )
+        assertEquals(
+            "causal-bs-locorg-v2;la=4",
+            BsLocoRgModelContract.REQUIRED_MODEL_DESCRIPTION,
         )
         assertEquals(44_100, BsLocoRgModelContract.SAMPLE_RATE_HZ)
         assertEquals(4_096, BsLocoRgModelContract.BLOCK_SAMPLES)
         assertEquals(1_536, BsLocoRgModelContract.WOLA_DELAY_SAMPLES)
+        assertEquals(4, BsLocoRgModelContract.LOOKAHEAD_FRAMES)
+        assertEquals(2_048, BsLocoRgModelContract.LOOKAHEAD_DELAY_SAMPLES)
+        assertEquals(3_584, BsLocoRgModelContract.TOTAL_DELAY_SAMPLES)
         assertEquals(40, BsLocoRgModelContract.ENV_BANDS)
-        assertEquals(147_840, BsLocoRgModelContract.CACHE_FLOAT_COUNT)
+        assertEquals(189_184, BsLocoRgModelContract.CACHE_FLOAT_COUNT)
         assertArrayEquals(intArrayOf(1, 8, 1_024, 4), BsLocoRgModelContract.INPUT_PACKED_SHAPE)
         assertArrayEquals(intArrayOf(1, 8, 40, 4), BsLocoRgModelContract.INPUT_ENV_SHAPE)
-        assertArrayEquals(intArrayOf(1, 147_840), BsLocoRgModelContract.INPUT_CACHE_SHAPE)
+        assertArrayEquals(intArrayOf(1, 189_184), BsLocoRgModelContract.INPUT_CACHE_SHAPE)
         assertArrayEquals(intArrayOf(1, 8, 1_024, 4), BsLocoRgModelContract.OUTPUT_VOCAL_SHAPE)
-        assertArrayEquals(intArrayOf(1, 147_840), BsLocoRgModelContract.OUTPUT_CACHE_SHAPE)
+        assertArrayEquals(intArrayOf(1, 189_184), BsLocoRgModelContract.OUTPUT_CACHE_SHAPE)
         assertEquals(
             setOf("BsLocoRGMinGruScan", "BsLocoRGRope"),
             BsLocoRgModelContract.REQUIRED_CUSTOM_OPS,
@@ -40,16 +47,16 @@ class SourceSeparationModelContractTest {
         )
 
         val hostSpec = PinnedReleaseModelSpec(
-            modelId = "bs-locorg-unified-200kT-custom-fp16",
+            modelId = "bs-locorg-la4-200kT-custom-fp16",
             contractId = BsLocoRgModelContract.CONTRACT_ID,
-            releaseTag = "v2.0.0",
-            assetFileName = "unified-200kT-p3-custom-fp16.tflite",
-            primaryUrl = "https://example.com/models/v2.0.0/unified-200kT-p3-custom-fp16.tflite",
-            expectedByteSize = 2_649_928L,
-            expectedSha256 = "5e425ce25227182c5a51db4931dcaa87881146c2cb0bce77879b3881818f1a45",
+            releaseTag = "causal-bs-locorg-v2",
+            assetFileName = "bs-locorg-la4-200kT-custom-fp16.tflite",
+            primaryUrl = "https://github.com/WluhWluh/bss-tflite/releases/download/causal-bs-locorg-v2/bs-locorg-la4-200kT-custom-fp16.tflite",
+            expectedByteSize = 2_664_928L,
+            expectedSha256 = "858a2e44b312e84ac54f9bb912dfff82cd124a7908a0950bb0277886c8d664d9",
         )
         assertEquals(BsLocoRgModelContract.CONTRACT_ID, hostSpec.contractId)
-        assertEquals("bs-locorg-unified-200kT-custom-fp16", hostSpec.modelId)
+        assertEquals("bs-locorg-la4-200kT-custom-fp16", hostSpec.modelId)
     }
 
     @Test

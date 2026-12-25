@@ -255,7 +255,7 @@ internal class Radix4FftPlanF32(val n: Int) {
 }
 
 /**
- * Shared immutable FP32 DSP lookup tables for contract `causal-bs-locorg-v1` (used by the
+ * Shared immutable FP32 DSP lookup tables for contract `causal-bs-locorg-v2` (used by the
  * pure-Kotlin JVM reference path in desktop unit tests).
  */
 internal object BsLocoRgDspTables {

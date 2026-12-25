@@ -139,8 +139,16 @@ class TfliteFlatBufferContractInspectorTest {
     }
 
     @Test
-    fun `dynamic cache sizes 147840 and 16384 are compatible`() {
-        for (cacheShape in listOf(intArrayOf(1, 147_840), intArrayOf(1, 262_144), intArrayOf(1, 16_384), intArrayOf(1, 4, 4_096))) {
+    fun `legacy L0 model description or missing description is strictly rejected`() {
+        assertContractMismatch(modelBytes(description = null))
+        assertContractMismatch(modelBytes(description = "MLIR Converted."))
+        assertContractMismatch(modelBytes(description = "causal-bs-locorg-v1;la=0"))
+        assertContractMismatch(modelBytes(description = "causal-bs-locorg-v2;la=2"))
+    }
+
+    @Test
+    fun `dynamic cache sizes 189184 147840 and 16384 are compatible`() {
+        for (cacheShape in listOf(intArrayOf(1, 189_184), intArrayOf(1, 147_840), intArrayOf(1, 262_144), intArrayOf(1, 16_384), intArrayOf(1, 4, 4_096))) {
             assertEquals(
                 TfliteModelCheckResult.Compatible,
                 inspect(
@@ -245,8 +253,9 @@ class TfliteFlatBufferContractInspectorTest {
         outputShapes: List<IntArray> = expectedOutputShapes,
         tensorTypes: List<Int> = List(inputShapes.size + outputShapes.size) { 0 },
         opSpecs: List<OpSpec> = defaultOpSpecs,
+        description: String? = BsLocoRgModelContract.REQUIRED_MODEL_DESCRIPTION,
     ): ByteArray {
-        return FlatBufferFixtureBuilder(inputShapes, outputShapes, tensorTypes, opSpecs).build()
+        return FlatBufferFixtureBuilder(inputShapes, outputShapes, tensorTypes, opSpecs, description).build()
     }
 
     private val expectedInputShapes = listOf(
@@ -288,6 +297,7 @@ class TfliteFlatBufferContractInspectorTest {
         private val outputShapes: List<IntArray>,
         private val tensorTypes: List<Int>,
         private val opSpecs: List<OpSpec>,
+        private val description: String?,
     ) {
         private val bytes = ByteArray(8192)
         private var position = 8
@@ -298,12 +308,16 @@ class TfliteFlatBufferContractInspectorTest {
             bytes[6] = 'L'.code.toByte()
             bytes[7] = '3'.code.toByte()
 
-            // Model: field 0 = version (absent), field 1 = operator_codes (@+4), field 2 = subgraphs (@+8).
-            val model = table(intArrayOf(0, 4, 8), objectSize = 12)
+            // Model: f0=version (absent), f1=operator_codes (@+4), f2=subgraphs (@+8), f3=description (@+12).
+            val hasDesc = description != null
+            val model = table(intArrayOf(0, 4, 8, if (hasDesc) 12 else 0), objectSize = 16)
             val opCodes = offsetVector(opSpecs.size)
             val subgraphs = offsetVector(1)
             putOffset(model + 4, opCodes.start)
             putOffset(model + 8, subgraphs.start)
+            if (hasDesc) {
+                putOffset(model + 12, writeString(description!!))
+            }
             putInt(0, model)
 
             opSpecs.forEachIndexed { index, spec ->
