@@ -36,3 +36,4 @@ dependencyResolutionManagement {
 rootProject.name = "media3-causal-separation"
 include(":separation-core")
 include(":separation-media3")
+include(":separation-model-download")

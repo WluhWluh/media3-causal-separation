@@ -1,9 +1,9 @@
-package io.github.wluhwluh.separation.core.repository
+package io.github.wluhwluh.separation.download.repository
 
 import android.net.Uri
-import io.github.wluhwluh.separation.core.model.LocalModelState
-import io.github.wluhwluh.separation.core.model.ModelTransferState
-import io.github.wluhwluh.separation.core.model.PinnedReleaseModelSpec
+import io.github.wluhwluh.separation.download.model.LocalModelState
+import io.github.wluhwluh.separation.download.model.ModelTransferState
+import io.github.wluhwluh.separation.download.model.PinnedReleaseModelSpec
 import kotlinx.coroutines.flow.StateFlow
 
 interface SourceSeparationModelRepository {

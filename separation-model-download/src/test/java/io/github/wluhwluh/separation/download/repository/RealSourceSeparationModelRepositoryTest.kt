@@ -1,13 +1,13 @@
-package io.github.wluhwluh.separation.core.repository
+package io.github.wluhwluh.separation.download.repository
 
-import io.github.wluhwluh.separation.core.model.HashMatchStatus
-import io.github.wluhwluh.separation.core.model.LocalModelState
-import io.github.wluhwluh.separation.core.model.ModelTransferException
-import io.github.wluhwluh.separation.core.model.ModelTransferFailureReason
-import io.github.wluhwluh.separation.core.model.ModelTransferSource
-import io.github.wluhwluh.separation.core.model.ModelTransferState
-import io.github.wluhwluh.separation.core.model.PinnedReleaseModelSpec
-import io.github.wluhwluh.separation.core.remote.ModelDownloadService
+import io.github.wluhwluh.separation.download.model.HashMatchStatus
+import io.github.wluhwluh.separation.download.model.LocalModelState
+import io.github.wluhwluh.separation.download.model.ModelTransferException
+import io.github.wluhwluh.separation.download.model.ModelTransferFailureReason
+import io.github.wluhwluh.separation.download.model.ModelTransferSource
+import io.github.wluhwluh.separation.download.model.ModelTransferState
+import io.github.wluhwluh.separation.download.model.PinnedReleaseModelSpec
+import io.github.wluhwluh.separation.download.remote.ModelDownloadService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch

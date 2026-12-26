@@ -1,4 +1,4 @@
-package io.github.wluhwluh.separation.core.remote
+package io.github.wluhwluh.separation.download.remote
 
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 

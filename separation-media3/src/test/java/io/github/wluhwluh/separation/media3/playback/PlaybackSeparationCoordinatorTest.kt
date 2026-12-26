@@ -16,11 +16,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.audio.AudioOffloadSupport
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.source.MediaSource
-import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
-import io.github.wluhwluh.separation.core.model.HashMatchStatus
-import io.github.wluhwluh.separation.core.model.LocalModelState
-import io.github.wluhwluh.separation.core.model.ModelTransferState
-import io.github.wluhwluh.separation.core.model.PinnedReleaseModelSpec
+import io.github.wluhwluh.separation.core.model.ResolvedModelPayload
+import io.github.wluhwluh.separation.core.model.SeparationModelSource
 import io.github.wluhwluh.separation.media3.model.SeparationExternalBlockReason
 import io.github.wluhwluh.separation.media3.model.SeparationPlaybackEvent
 import io.github.wluhwluh.separation.media3.model.SeparationSessionPhase
@@ -28,7 +25,6 @@ import io.github.wluhwluh.separation.media3.model.SeparationUnsupportedReason
 import io.github.wluhwluh.separation.core.model.SessionCreationException
 import io.github.wluhwluh.separation.core.model.SessionCreationFailureReason
 import io.github.wluhwluh.separation.media3.model.UnsupportedNoticeTrigger
-import io.github.wluhwluh.separation.core.repository.SourceSeparationModelRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -55,17 +51,6 @@ import java.util.concurrent.atomic.AtomicLong
 
 @OptIn(UnstableApi::class)
 class PlaybackSeparationCoordinatorTest {
-    private companion object {
-        val TEST_MODEL_SPEC = PinnedReleaseModelSpec(
-            modelId = "bs-locorg-unified-200kT-custom-fp16",
-            contractId = BsLocoRgModelContract.CONTRACT_ID,
-            releaseTag = "v2.0.0",
-            assetFileName = "unified-200kT-p3-custom-fp16.tflite",
-            primaryUrl = "https://example.invalid/unified-200kT-p3-custom-fp16.tflite",
-            expectedByteSize = 2_649_928L,
-            expectedSha256 = "5e425ce25227182c5a51db4931dcaa87881146c2cb0bce77879b3881818f1a45",
-        )
-    }
 
     // -------------------------------------------------------------------------
     // Test Doubles
@@ -210,22 +195,8 @@ class PlaybackSeparationCoordinatorTest {
         }
     }
 
-    private class FakeModelRepository : SourceSeparationModelRepository {
-        override val pinnedSpec: PinnedReleaseModelSpec = TEST_MODEL_SPEC
-        override val transferState: StateFlow<ModelTransferState> = MutableStateFlow(ModelTransferState.Idle)
-        override suspend fun inspectLocalModel(): LocalModelState = LocalModelState.Present(
-            file = File("coordinator-test-model.tflite"),
-            byteSize = 2_649_928L,
-            sha256 = pinnedSpec.expectedSha256,
-            hashMatchStatus = HashMatchStatus.MATCHES_PINNED,
-        )
-
-        override suspend fun downloadOfficialModel() = Result.failure<LocalModelState.Present>(UnsupportedOperationException())
-        override suspend fun downloadModelFromUrl(url: String) = Result.failure<LocalModelState.Present>(UnsupportedOperationException())
-        override suspend fun importLocalModel(uri: Uri) = Result.failure<LocalModelState.Present>(UnsupportedOperationException())
-        override fun cancelTransfer() = Unit
-        override suspend fun deleteLocalModel() = Unit
-    }
+    private fun fakeModelSource(): SeparationModelSource =
+        SeparationModelSource { ResolvedModelPayload.FilePath(File("coordinator-test-model.tflite")) }
 
     private class FakeRuntimeProvider(
         private val createSessionHook: () -> Result<SourceSeparationInferenceSession>,
@@ -285,7 +256,7 @@ class PlaybackSeparationCoordinatorTest {
     ): PlaybackSeparationCoordinator {
         return PlaybackSeparationCoordinator(
             runtimeProvider = runtimeProvider,
-            modelRepository = FakeModelRepository(),
+            modelSource = fakeModelSource(),
             passthroughProbe = DefaultPassthroughFallbackProbe(
                 ffmpegSupports = { false },
                 mediaCodecHasPcmDecoder = { false },
@@ -747,7 +718,7 @@ class PlaybackSeparationCoordinatorTest {
 
         val coordinator = PlaybackSeparationCoordinator(
             runtimeProvider = FakeRuntimeProvider { Result.success(FakeInferenceSession()) },
-            modelRepository = FakeModelRepository(),
+            modelSource = fakeModelSource(),
             passthroughProbe = DefaultPassthroughFallbackProbe(ffmpegSupports = { false }, mediaCodecHasPcmDecoder = { false }),
             graceTimerSchedulerFactory = { FakeGraceScheduler() },
             audioDeviceRouteMonitorFactory = {
@@ -789,7 +760,7 @@ class PlaybackSeparationCoordinatorTest {
         val startCount = AtomicInteger(0)
         val coordinator = PlaybackSeparationCoordinator(
             runtimeProvider = FakeRuntimeProvider { Result.success(FakeInferenceSession()) },
-            modelRepository = FakeModelRepository(),
+            modelSource = fakeModelSource(),
             passthroughProbe = DefaultPassthroughFallbackProbe(ffmpegSupports = { false }, mediaCodecHasPcmDecoder = { false }),
             graceTimerSchedulerFactory = { FakeGraceScheduler() },
             audioDeviceRouteMonitorFactory = {

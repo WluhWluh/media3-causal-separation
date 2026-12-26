@@ -1,6 +1,5 @@
 package io.github.wluhwluh.separation.core.dsp
 
-import android.net.Uri
 import android.os.Build
 import android.os.Process
 import android.util.Log
@@ -8,22 +7,18 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.wluhwluh.separation.core.model.BlockProcessMetrics
 import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
-import io.github.wluhwluh.separation.core.model.HashMatchStatus
-import io.github.wluhwluh.separation.core.model.LocalModelState
 import io.github.wluhwluh.separation.core.model.PcmEncoding
-import io.github.wluhwluh.separation.core.model.PinnedReleaseModelSpec
 import io.github.wluhwluh.separation.core.model.SeparationAudioFormat
-import io.github.wluhwluh.separation.core.repository.RealSourceSeparationModelRepository
-import io.github.wluhwluh.separation.core.repository.SourceSeparationModelRepository
+import io.github.wluhwluh.separation.core.model.SeparationModelSource
 import io.github.wluhwluh.separation.core.runtime.NativeCpuInferenceSession
 import io.github.wluhwluh.separation.core.runtime.NativeCpuRuntimeProvider
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
@@ -76,20 +71,21 @@ class CausalSeparationEngineDeviceTest {
     )
 
     @Test
-    fun singleSessionMultiFormatSwitchEndToEndOnRealFp16Model(): Unit = runBlocking {
+    fun singleSessionMultiFormatSwitchEndToEndOnRealModel(): Unit = runBlocking {
         val targetContext = InstrumentationRegistry.getInstrumentation().targetContext
         val provider = NativeCpuRuntimeProvider()
-        val repository = RealSourceSeparationModelRepository(
-            context = targetContext,
-            pinnedSpec = TEST_OFFICIAL_SPEC,
-        )
 
         val abi = currentProcessAbi()
         val expectedThreads = NativeCpuRuntimeProvider.recommendedCpuThreads(
             Runtime.getRuntime().availableProcessors(),
         )
-        val initialModelState = withContext(Dispatchers.Main) { repository.inspectLocalModel() }
-        val modelFile = ensureOfficialFp16Model(repository, initialModelState)
+        val stagedModel = findStagedModel(targetContext.cacheDir)
+        assumeTrue(
+            "Stage a causal-bs-locorg-v2 custom .tflite in ${targetContext.cacheDir.absolutePath} to run device engine test",
+            stagedModel != null,
+        )
+        val modelFile = stagedModel!!
+        val modelSource = SeparationModelSource.fromBytes { modelFile.readBytes() }
 
         val workerDispatcher = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "Separation-DeviceTestWorker")
@@ -97,7 +93,7 @@ class CausalSeparationEngineDeviceTest {
 
         try {
             withContext(workerDispatcher) {
-                val session = provider.createSession(modelFile, numThreads = null).getOrThrow()
+                val session = provider.createSession(modelSource, numThreads = null).getOrThrow()
                 val cpuSession = session as? NativeCpuInferenceSession
                 assertNotNull("Expected NativeCpuInferenceSession implementation", cpuSession)
                 cpuSession!!
@@ -252,33 +248,10 @@ class CausalSeparationEngineDeviceTest {
         }
     }
 
-    private suspend fun ensureOfficialFp16Model(
-        repository: SourceSeparationModelRepository,
-        initialState: LocalModelState,
-    ): File {
-        if (initialState is LocalModelState.Present &&
-            initialState.hashMatchStatus == HashMatchStatus.MATCHES_PINNED &&
-            initialState.file.isFile
-        ) {
-            return initialState.file
-        }
-
-        val targetContext = InstrumentationRegistry.getInstrumentation().targetContext
-        val stagedFp16 = File(targetContext.cacheDir, TEST_OFFICIAL_SPEC.assetFileName)
-        if (stagedFp16.isFile && stagedFp16.length() == TEST_OFFICIAL_SPEC.expectedByteSize) {
-            val imported = repository.importLocalModel(Uri.fromFile(stagedFp16))
-            assertTrue("Import staged FP16 failed: ${imported.exceptionOrNull()}", imported.isSuccess)
-            val state = imported.getOrThrow()
-            assertEquals(HashMatchStatus.MATCHES_PINNED, state.hashMatchStatus)
-            return state.file
-        }
-
-        val downloaded = repository.downloadOfficialModel()
-        assertTrue("Official FP16 download failed: ${downloaded.exceptionOrNull()}", downloaded.isSuccess)
-        val state = downloaded.getOrThrow()
-        assertEquals(HashMatchStatus.MATCHES_PINNED, state.hashMatchStatus)
-        return state.file
-    }
+    private fun findStagedModel(cacheDir: File): File? =
+        MODEL_CANDIDATE_NAMES
+            .map { File(cacheDir, it) }
+            .firstOrNull { it.isFile && it.length() > 0L }
 
     private fun runFormatPass(
         label: String,
@@ -437,14 +410,10 @@ class CausalSeparationEngineDeviceTest {
     companion object {
         private const val TAG = "CausalSepDeviceTest"
 
-        private val TEST_OFFICIAL_SPEC = PinnedReleaseModelSpec(
-            modelId = "bs-locorg-la4-200kT-custom-fp16",
-            contractId = BsLocoRgModelContract.CONTRACT_ID,
-            releaseTag = "causal-bs-locorg-v2",
-            assetFileName = "bs-locorg-la4-200kT-custom-fp16.tflite",
-            primaryUrl = "https://github.com/WluhWluh/bss-tflite/releases/download/causal-bs-locorg-v2/bs-locorg-la4-200kT-custom-fp16.tflite",
-            expectedByteSize = 2_664_928L,
-            expectedSha256 = "858a2e44b312e84ac54f9bb912dfff82cd124a7908a0950bb0277886c8d664d9",
+        private val MODEL_CANDIDATE_NAMES = listOf(
+            "flagship-200kT-custom-v2d-w8only.tflite",
+            "bs-locorg-la4-200kT-custom-fp16.tflite",
+            "flagship-200kT-custom-fp16.tflite",
         )
     }
 }

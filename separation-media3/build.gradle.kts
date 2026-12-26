@@ -50,7 +50,6 @@ kotlin {
         jvmTarget.set(JvmTarget.JVM_17)
         optIn.add("kotlin.RequiresOptIn")
     }
-    jvmToolchain(21)
 }
 
 dependencies {

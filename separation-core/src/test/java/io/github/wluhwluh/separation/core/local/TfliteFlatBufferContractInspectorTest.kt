@@ -232,10 +232,19 @@ class TfliteFlatBufferContractInspectorTest {
         assertContractMismatch(modelBytes(tensorTypes = listOf(0, 0, 0, 0, 1)))
     }
 
+    @Test
+    fun `empty byte buffer has invalid format`() {
+        val result = TfliteFlatBufferContractInspector.inspect(ByteArray(0))
+        assertTrue("Expected invalid format, found $result", result is TfliteModelCheckResult.InvalidFormat)
+    }
+
     private fun inspect(bytes: ByteArray): TfliteModelCheckResult {
         val modelFile = File(testDirectory, "model-${System.nanoTime()}.tflite")
         modelFile.writeBytes(bytes)
-        return TfliteFlatBufferContractInspector.inspect(modelFile)
+        val fileResult = TfliteFlatBufferContractInspector.inspect(modelFile)
+        val bufferResult = TfliteFlatBufferContractInspector.inspect(bytes)
+        assertEquals("File and ByteArray inspection diverged", fileResult, bufferResult)
+        return fileResult
     }
 
     private fun assertInvalidFormat(bytes: ByteArray) {

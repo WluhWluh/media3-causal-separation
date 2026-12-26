@@ -274,6 +274,7 @@ class NativeCpuInferenceSession private constructor(
         const val PACKED_FLOAT_COUNT = 1 * 8 * BsLocoRgModelContract.BINS * 4  // 32,768
         const val ENV_FLOAT_COUNT = 1 * 8 * BsLocoRgModelContract.ENV_BANDS * 4 // 1,280
         const val VOCAL_FLOAT_COUNT = 1 * 8 * BsLocoRgModelContract.BINS * 4   // 32,768
+        const val MAX_MODEL_BYTES = 64 * 1024 * 1024                           // 64 MiB
 
         internal fun validateModelContractOrThrow(modelFile: File) {
             when (val check = TfliteFlatBufferContractInspector.inspect(modelFile)) {
@@ -295,6 +296,32 @@ class NativeCpuInferenceSession private constructor(
             }
         }
 
+        internal fun validateModelContractOrThrow(modelBytes: ByteArray) {
+            if (modelBytes.size > MAX_MODEL_BYTES) {
+                throw SessionCreationException(
+                    reason = SessionCreationFailureReason.INVALID_TFLITE_FORMAT,
+                    message = "Model payload exceeds $MAX_MODEL_BYTES-byte safety limit (${modelBytes.size} bytes)",
+                )
+            }
+            when (val check = TfliteFlatBufferContractInspector.inspect(modelBytes)) {
+                is TfliteModelCheckResult.Compatible -> Unit
+                is TfliteModelCheckResult.MissingFile -> throw SessionCreationException(
+                    reason = SessionCreationFailureReason.MODEL_FILE_MISSING,
+                    message = "In-memory model payload is missing",
+                )
+
+                is TfliteModelCheckResult.InvalidFormat -> throw SessionCreationException(
+                    reason = SessionCreationFailureReason.INVALID_TFLITE_FORMAT,
+                    message = check.diagnostic,
+                )
+
+                is TfliteModelCheckResult.ContractMismatch -> throw SessionCreationException(
+                    reason = SessionCreationFailureReason.MODEL_CONTRACT_MISMATCH,
+                    message = check.diagnostic,
+                )
+            }
+        }
+
         internal fun create(
             modelFile: File,
             numThreads: Int,
@@ -302,10 +329,41 @@ class NativeCpuInferenceSession private constructor(
             supportsNativeBlockDsp: Boolean = true,
         ): NativeCpuInferenceSession {
             validateModelContractOrThrow(modelFile)
-
             val safeThreads = numThreads.coerceAtLeast(1)
-            val handle = try {
+            return instantiateFromHandle(
+                safeThreads = safeThreads,
+                nativeBridge = nativeBridge,
+                supportsNativeBlockDsp = supportsNativeBlockDsp,
+            ) {
                 nativeBridge.create(modelFile.absolutePath, safeThreads)
+            }
+        }
+
+        internal fun createFromBytes(
+            modelBytes: ByteArray,
+            numThreads: Int,
+            nativeBridge: BsLocoRgNativeBridge = DefaultBsLocoRgNativeBridge,
+            supportsNativeBlockDsp: Boolean = true,
+        ): NativeCpuInferenceSession {
+            validateModelContractOrThrow(modelBytes)
+            val safeThreads = numThreads.coerceAtLeast(1)
+            return instantiateFromHandle(
+                safeThreads = safeThreads,
+                nativeBridge = nativeBridge,
+                supportsNativeBlockDsp = supportsNativeBlockDsp,
+            ) {
+                nativeBridge.createFromBuffer(modelBytes, safeThreads)
+            }
+        }
+
+        private inline fun instantiateFromHandle(
+            safeThreads: Int,
+            nativeBridge: BsLocoRgNativeBridge,
+            supportsNativeBlockDsp: Boolean,
+            createHandle: () -> Long,
+        ): NativeCpuInferenceSession {
+            val handle = try {
+                createHandle()
             } catch (error: UnsatisfiedLinkError) {
                 throw SessionCreationException(
                     reason = SessionCreationFailureReason.RUNTIME_UNAVAILABLE,

@@ -9,10 +9,15 @@ plugins {
 group = providers.gradleProperty("GROUP").get()
 version = providers.gradleProperty("VERSION_NAME").get()
 
+val overrideNdkVersion = providers.gradleProperty("separation.ndkVersion").orNull
+    ?.trim()?.takeIf { it.isNotEmpty() }
+    ?: providers.systemProperty("separation.ndkVersion").orNull
+        ?.trim()?.takeIf { it.isNotEmpty() }
+
 android {
     namespace = "io.github.wluhwluh.separation.core"
     compileSdk = 37
-    ndkVersion = "30.0.16248370"
+    ndkVersion = overrideNdkVersion ?: "30.0.16248370"
 
     defaultConfig {
         minSdk = 26
@@ -73,15 +78,12 @@ kotlin {
         jvmTarget.set(JvmTarget.JVM_17)
         optIn.add("kotlin.RequiresOptIn")
     }
-    jvmToolchain(21)
 }
 
 dependencies {
     api(libs.kotlinx.coroutines.android)
-    implementation(libs.okhttp)
 
     testImplementation(libs.junit)
-    testImplementation(libs.okhttp)
     androidTestImplementation(libs.junit)
     androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.androidx.test.ext.junit)
@@ -97,7 +99,7 @@ afterEvaluate {
                     name.set("media3-causal-separation: separation-core")
                     description.set(
                         "Pure Kotlin causal streaming DSP (1..24 channels), TFLite contract preflight, " +
-                            "model repository, and self-contained 4-ABI CPU inference runtime for Android.",
+                            "in-memory/file model sources, and self-contained 4-ABI CPU inference runtime for Android.",
                     )
                     url.set("https://github.com/WluhWluh/media3-causal-separation")
                     licenses {

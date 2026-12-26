@@ -4,37 +4,26 @@ Headless, UI-agnostic, real-time causal vocal/accompaniment source separation li
 
 ## Modules
 
-- `:separation-core`: Causal streaming BS-LocoRG DSP (`1..24` channels, scale-equivariant No-AGC FP32 unit-RMS boundary, `lr_rel` + BS40 transient envelope, `0`-offset WOLA, exact rational polyphase Kaiser-sinc resampler), TFLite FlatBuffer I/O & custom-op contract preflight, model downloader/repository, and self-contained 4-ABI C++ NEON/SSE2 native DSP + XNNPACK runtime (`bs-locorg-cpu-runtime`, Apache-2.0, `~0.96 MiB` gzipped across all 4 ABIs). Zero Media3, zero UI, and zero Google Play Services dependencies.
-- `:separation-media3`: Drop-in Media3 real-time `ForwardingAudioSink` + `TrackSelector` integration preserving downstream `AudioProcessor`s (`ReplayGain`, `Balance`, `SkipSilence`, `Sonic`), `AudioEffect`/EQ sessions, `audioFloatOutput`, gapless transitions, paused in-memory stem/dry remix, paused zero-offset refill, and calibrated low-latency live blend mixing, plus a DI-free headless controller. Zero UI and zero localized string resources.
+- `:separation-core`: Causal streaming BS-LocoRG DSP (`1..24` channels, scale-equivariant No-AGC FP32 unit-RMS boundary, `lr_rel` + BS40 transient envelope, `0`-offset WOLA, exact rational polyphase Kaiser-sinc resampler), TFLite FlatBuffer I/O & custom-op contract preflight (file & in-memory `ByteArray`), read-only `SeparationModelSource` (`fromAsset`, `fromFile`, `fromBytes`), and self-contained 4-ABI C++ NEON/SSE2 native DSP + XNNPACK runtime (`bs-locorg-cpu-runtime`, Apache-2.0, `~0.96 MiB` gzipped across all 4 ABIs). **Zero network/OkHttp, zero Media3, zero UI, and zero Google Play Services dependencies.**
+- `:separation-media3`: Drop-in Media3 real-time `ForwardingAudioSink` + `TrackSelector` integration preserving downstream `AudioProcessor`s (`ReplayGain`, `Balance`, `SkipSilence`, `Sonic`), `AudioEffect`/EQ sessions, `audioFloatOutput`, gapless transitions, paused in-memory stem/dry remix, paused zero-offset refill, and calibrated low-latency live blend mixing, plus a lean DI-free headless controller backed by `SeparationModelSource`. Zero UI, zero network, and zero localized string resources.
+- `:separation-model-download` *(optional)*: HTTPS model download (with optional GitHub mirror fallback via OkHttp), SAF local `.tflite` import, SHA-256 verification, `noBackupFilesDir` disk slot repository (`RealSourceSeparationModelRepository`), and `RepositoryModelSource` adapter bridging downloaded models into `:separation-media3`. Hosts bundling compliant weights inside APK `assets/` do not need to depend on this module.
 
-## Model Source Policy (Host-Specified)
+## Model Contract & Bundled Asset Loading
 
-This library freezes the **model I/O, custom-op, and DSP contract** (`causal-bs-locorg-v2`, `L = 4` causal lookahead / `3,584`-sample `~81.27 ms` algorithmic delay), **without hardcoding any default model download URL or SHA-256**. Host applications must explicitly supply a `PinnedReleaseModelSpec` (or pass `null` when supporting only custom URL / local file import).
+This library freezes the **model I/O, custom-op, and DSP contract** (`causal-bs-locorg-v2`, `L = 4` causal lookahead / `3,584`-sample `~81.27 ms` algorithmic delay), without bundling or hardcoding any third-party model URL or checksum.
 
-Models must be exported with `--runtime-preset custom` (containing single-partition `BsLocoRGMinGruScan` and `BsLocoRGRope` ops and FlatBuffer `Model.description` matching `causal-bs-locorg-v2;la=4`), for example:
+Models must be exported with `--runtime-preset custom` (containing single-partition `BsLocoRGMinGruScan` and `BsLocoRGRope` ops and FlatBuffer `Model.description` matching `causal-bs-locorg-v2;la=4`), supporting both `FP16` and per-channel `INT8` weight-only (`DEQUANTIZE` v4) weights.
 
-```kotlin
-val modelSpec = PinnedReleaseModelSpec(
-    modelId = "bs-locorg-la4-200kT-custom-fp16",
-    contractId = BsLocoRgModelContract.CONTRACT_ID,
-    releaseTag = "causal-bs-locorg-v2",
-    assetFileName = "bs-locorg-la4-200kT-custom-fp16.tflite",
-    primaryUrl = "https://github.com/WluhWluh/bss-tflite/releases/download/causal-bs-locorg-v2/bs-locorg-la4-200kT-custom-fp16.tflite",
-    expectedByteSize = 2_664_928L,
-    expectedSha256 = "858a2e44b312e84ac54f9bb912dfff82cd124a7908a0950bb0277886c8d664d9",
-)
-```
+When bundling weights directly inside the host APK (`app/src/main/assets/models/<model>.tflite`), keep Gradle's default APK ZIP compression (do **not** add `noCompress += "tflite"`) and use `Media3SourceSeparation.createFromAsset(...)`: the compressed asset is inflated straight into memory via `nativeCreateFromBuffer` with **zero temporary disk writes and zero duplicate flash storage**.
 
-## Quick Start (Media3 / ExoPlayer)
+## Quick Start (Bundled Asset in Media3 / ExoPlayer)
 
-The API uses a single orthogonal model for both single-player and multi-player hosts: one global `SourceSeparationPlaybackHooks` coordinator and one `SeparationPlaybackBinding` per `ExoPlayer` instance. All bindings share a single native inference session, model weight allocation, and worker thread; recurrent-cache slots start at **1 slot (`~0.9 MiB`)** and grow lazily on demand (up to `24` channel pairs) without clearing warm caches.
+The API uses a single orthogonal model for both single-player and multi-player hosts: one global `SourceSeparationPlaybackHooks` coordinator and one `SeparationPlaybackBinding` per `ExoPlayer` instance. All bindings share a single native inference session, model weight allocation, and worker thread; recurrent-cache slots start at **1 slot (`~1.44 MiB` ping-pong)** and grow lazily on demand (up to `24` channel pairs) without clearing warm caches.
 
 ```kotlin
-val separation = Media3SourceSeparation.create(
+val separation = Media3SourceSeparation.createFromAsset(
     context = applicationContext,
-    config = Media3SourceSeparationConfig(
-        pinnedModelSpec = modelSpec, // or null for custom URL / local import only
-    ),
+    assetPath = "models/bs_locorg_v2.tflite",
 )
 val hooks = separation.playbackHooks
 val binding = hooks.createBinding(isPrimary = true)
@@ -60,6 +49,21 @@ val player = ExoPlayer.Builder(context, renderersFactory)
 binding.attachPlayer(player)
 ```
 
+### Optional Downloadable / SAF-Imported Models (`:separation-model-download`)
+
+Hosts that want runtime model downloads or Storage Access Framework `.tflite` imports can additionally depend on `:separation-model-download` and bridge `RealSourceSeparationModelRepository` via `RepositoryModelSource`:
+
+```kotlin
+val repository = RealSourceSeparationModelRepository(
+    context = applicationContext,
+    pinnedSpec = modelSpec, // or null for custom URL / local import only
+)
+val separation = Media3SourceSeparation.create(
+    context = applicationContext,
+    modelSource = RepositoryModelSource(repository),
+)
+```
+
 ### Multi-Deck Crossfade & Dynamic Multi-Player Support
 
 For dual-deck crossfade engines (e.g. `playerA` / `playerB` role swaps) or dynamic secondary players, create one `SeparationPlaybackBinding` per `ExoPlayer`:
@@ -82,7 +86,7 @@ deckA.close()
 
 ### Integration Notes
 
-- **JVM Target**: Both modules build with JDK 21 toolchain while emitting **JVM 17 bytecode**, supporting both JVM 17 and JVM 21 host projects.
+- **JVM Target**: All modules emit **JVM 17 bytecode** without pinning a rigid JDK toolchain version, supporting both JDK 17 and JDK 21 host / CI / F-Droid environments.
 - **Audio Offload**: Combine user offload preference with `hooks.isAudioOffloadBlocked` via `effectiveAudioOffloadFlow(...)` (automatically aggregated across all active bindings).
 - **External Route Blocking**: Call `hooks.setExternalBlock(reason, active)` with `SeparationExternalBlockReason.BIT_PERFECT`, `REMOTE_OUTPUT`, or `HOST_POLICY` (reflected in `state.externalBlockReasons` / `state.isExternallyBlocked` and surfaced via `SeparationPlaybackEvent.ExternalRouteBlocked(reason)`).
 - **Audio Route Changes**: By default (`autoMonitorAudioRouteChanges = true`), attaching a player registers an `AudioManager.AudioDeviceCallback` and unregisters it on `release()`. Hosts with custom active-route observers can additionally call `hooks.onAudioRouteChanged()`.
@@ -100,11 +104,14 @@ includeBuild("third_party/media3-causal-separation") {
     dependencySubstitution {
         substitute(module("io.github.wluhwluh:separation-core")).using(project(":separation-core"))
         substitute(module("io.github.wluhwluh:separation-media3")).using(project(":separation-media3"))
+        substitute(module("io.github.wluhwluh:separation-model-download")).using(project(":separation-model-download"))
     }
 }
 ```
 
-If the host project uses a different AGP version than this repository's `gradle/libs.versions.toml`, set `systemProp.separation.agpVersion=<host-agp-version>` in the host's root `gradle.properties` (or pass `-Pseparation.agpVersion=<host-agp-version>`) so AGP's single-version rule is satisfied without editing the submodule.
+Host build-environment overrides (without editing the submodule):
+- **AGP version**: set `systemProp.separation.agpVersion=<host-agp-version>` in the host's root `gradle.properties` (or pass `-Pseparation.agpVersion=<version>`).
+- **NDK version**: set `systemProp.separation.ndkVersion=<host-ndk-version>` (or `-Pseparation.ndkVersion=<version>`) to match CI or F-Droid's preinstalled LTS NDK (e.g. `27.2.12479018` / `28.2.13676358` / `30.0.16248370`).
 
 ## License
 

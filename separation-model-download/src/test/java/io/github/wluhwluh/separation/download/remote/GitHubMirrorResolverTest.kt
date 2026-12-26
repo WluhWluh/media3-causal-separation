@@ -1,4 +1,4 @@
-package io.github.wluhwluh.separation.core.remote
+package io.github.wluhwluh.separation.download.remote
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

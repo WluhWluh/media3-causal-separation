@@ -27,13 +27,7 @@ import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
-import io.github.wluhwluh.separation.core.model.HashMatchStatus
-import io.github.wluhwluh.separation.core.model.LocalModelState
-import io.github.wluhwluh.separation.core.model.ModelTransferFailureReason
-import io.github.wluhwluh.separation.core.model.ModelTransferState
-import io.github.wluhwluh.separation.core.model.PinnedReleaseModelSpec
-import io.github.wluhwluh.separation.core.repository.RealSourceSeparationModelRepository
-import io.github.wluhwluh.separation.core.repository.SourceSeparationModelRepository
+import io.github.wluhwluh.separation.core.model.SeparationModelSource
 import io.github.wluhwluh.separation.core.runtime.NativeCpuRuntimeProvider
 import io.github.wluhwluh.separation.core.runtime.SourceSeparationRuntimeProvider
 import io.github.wluhwluh.separation.media3.Media3SourceSeparation
@@ -71,6 +65,7 @@ import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -671,8 +666,8 @@ class PlaybackSeparationDeviceTest {
         }
 
         // Stage model on IO thread BEFORE arming StrictMode on the Android Main Thread.
-        val modelStorageDir = File(context.filesDir, "media3_device_test_models")
-        ensureModelReady(context, modelStorageDir)
+        val stagedModel = findStagedModelOrSkip(context)
+        val modelSource = SeparationModelSource.fromBytes { stagedModel.readBytes() }
 
         val strictExecutor = Executors.newSingleThreadExecutor { r ->
             Thread(r, "StrictMode-Listener").apply { isDaemon = true }
@@ -715,8 +710,7 @@ class PlaybackSeparationDeviceTest {
             Media3SourceSeparation.create(
                 context = context,
                 config = Media3SourceSeparationConfig(
-                    pinnedModelSpec = testPinnedSpec(),
-                    modelStorageDir = modelStorageDir,
+                    modelSource = modelSource,
                 ),
             )
         }
@@ -801,92 +795,18 @@ class PlaybackSeparationDeviceTest {
     }
 
     // -------------------------------------------------------------------------
-    // Test 6: Null pinnedModelSpec rejects official download & allows local import
-    // -------------------------------------------------------------------------
-
-    @Test
-    fun nullPinnedSpecRejectsOfficialDownloadAndAllowsLocalImport() = runBlocking {
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val stagedModel = withContext(Dispatchers.IO) {
-            ensureModelReady(context, File(context.filesDir, "media3_device_test_models"))
-        }
-        val nullSpecDir = File(context.filesDir, "media3_null_spec_device_test").apply {
-            deleteRecursively()
-            mkdirs()
-        }
-        val lib = Media3SourceSeparation.create(
-            context = context,
-            config = Media3SourceSeparationConfig(
-                pinnedModelSpec = null,
-                modelStorageDir = nullSpecDir,
-            ),
-        )
-        try {
-            val officialDownload = withContext(Dispatchers.IO) {
-                lib.modelRepository.downloadOfficialModel()
-            }
-            assertTrue("Expected official download to fail when pinnedModelSpec == null", officialDownload.isFailure)
-            val transferState = lib.modelRepository.transferState.value
-            assertTrue("Expected LastTransferFailed transferState, got $transferState", transferState is ModelTransferState.LastTransferFailed)
-            assertEquals(
-                ModelTransferFailureReason.OFFICIAL_SPEC_UNCONFIGURED,
-                (transferState as ModelTransferState.LastTransferFailed).reason,
-            )
-
-            val imported = withContext(Dispatchers.IO) {
-                lib.modelRepository.importLocalModel(Uri.fromFile(stagedModel))
-            }
-            assertTrue("Local import must succeed with pinnedModelSpec == null: ${imported.exceptionOrNull()}", imported.isSuccess)
-            val present = imported.getOrThrow()
-            assertEquals(HashMatchStatus.NO_PINNED_SPEC, present.hashMatchStatus)
-            assertTrue(present.isAvailableForSession)
-        } finally {
-            lib.close()
-            nullSpecDir.deleteRecursively()
-        }
-    }
-
-    // -------------------------------------------------------------------------
     // Harness, Runtime/Model Setup, and Self-Contained Audio Synthesizers
     // -------------------------------------------------------------------------
 
-    private fun testPinnedSpec() = PinnedReleaseModelSpec(
-        modelId = "bs-locorg-la4-200kT-custom-fp16",
-        contractId = BsLocoRgModelContract.CONTRACT_ID,
-        releaseTag = OFFICIAL_TAG,
-        assetFileName = TEST_MODEL_FILENAME,
-        primaryUrl = OFFICIAL_URL,
-        expectedByteSize = OFFICIAL_BYTE_SIZE,
-        expectedSha256 = OFFICIAL_SHA256,
-    )
-
-    private suspend fun ensureModelReady(
-        context: Context,
-        storageDir: File,
-    ): File {
-        val repository = RealSourceSeparationModelRepository(
-            context = context,
-            pinnedSpec = testPinnedSpec(),
-            storageDir = storageDir,
+    private fun findStagedModelOrSkip(context: Context): File {
+        val staged = MODEL_CANDIDATE_NAMES
+            .map { File(context.cacheDir, it) }
+            .firstOrNull { it.isFile && it.length() > 0L }
+        assumeTrue(
+            "Stage a causal-bs-locorg-v2 custom .tflite in ${context.cacheDir.absolutePath} to run Media3 device test",
+            staged != null,
         )
-        val initialState = withContext(Dispatchers.IO) { repository.inspectLocalModel() }
-        if (initialState is LocalModelState.Present &&
-            initialState.hashMatchStatus == HashMatchStatus.MATCHES_PINNED &&
-            initialState.file.isFile
-        ) {
-            return initialState.file
-        }
-        val cachedFp16 = File(context.cacheDir, TEST_MODEL_FILENAME)
-        if (cachedFp16.isFile && cachedFp16.length() == OFFICIAL_BYTE_SIZE) {
-            val imported = withContext(Dispatchers.IO) { repository.importLocalModel(Uri.fromFile(cachedFp16)) }
-            assertTrue("Import cached FP16 failed: ${imported.exceptionOrNull()}", imported.isSuccess)
-            return imported.getOrThrow().file
-        }
-        val downloaded = withContext(Dispatchers.IO) { repository.downloadOfficialModel() }
-        assertTrue("Official FP16 download failed: ${downloaded.exceptionOrNull()}", downloaded.isSuccess)
-        val file = downloaded.getOrThrow().file
-        withContext(Dispatchers.IO) { file.copyTo(cachedFp16, overwrite = true) }
-        return file
+        return staged!!
     }
 
     private suspend fun createHarness(
@@ -896,21 +816,17 @@ class PlaybackSeparationDeviceTest {
     ): DevicePlaybackHarness {
         val abi = currentProcessAbi()
         val routeSummary = describeOutputRoute(context)
-        val storageDir = File(context.filesDir, "media3_device_test_models")
-
-        if (!skipSetupIo) {
-            ensureModelReady(context, storageDir)
+        val stagedModel = if (skipSetupIo) {
+            withContext(Dispatchers.IO) { findStagedModelOrSkip(context) }
+        } else {
+            findStagedModelOrSkip(context)
         }
         val provider = NativeCpuRuntimeProvider()
-        val repository: SourceSeparationModelRepository = RealSourceSeparationModelRepository(
-            context = context,
-            pinnedSpec = testPinnedSpec(),
-            storageDir = storageDir,
-        )
+        val modelSource = SeparationModelSource.fromBytes { stagedModel.readBytes() }
         val coordinator = PlaybackSeparationCoordinator(
             context = context,
             runtimeProvider = provider,
-            modelRepository = repository,
+            modelSource = modelSource,
         )
         val binding = coordinator.createBinding(isPrimary = true)
         val observingInnerRef = AtomicReference<ObservingInnerSink?>(null)
@@ -1367,11 +1283,10 @@ class PlaybackSeparationDeviceTest {
 
     companion object {
         private const val TAG = "PlaybackSepDeviceTest"
-        private const val TEST_MODEL_FILENAME = "bs-locorg-la4-200kT-custom-fp16.tflite"
-        private const val OFFICIAL_URL =
-            "https://github.com/WluhWluh/bss-tflite/releases/download/causal-bs-locorg-v2/bs-locorg-la4-200kT-custom-fp16.tflite"
-        private const val OFFICIAL_TAG = "causal-bs-locorg-v2"
-        private const val OFFICIAL_SHA256 = "858a2e44b312e84ac54f9bb912dfff82cd124a7908a0950bb0277886c8d664d9"
-        private const val OFFICIAL_BYTE_SIZE = 2_664_928L
+        private val MODEL_CANDIDATE_NAMES = listOf(
+            "flagship-200kT-custom-v2d-w8only.tflite",
+            "bs-locorg-la4-200kT-custom-fp16.tflite",
+            "flagship-200kT-custom-fp16.tflite",
+        )
     }
 }

@@ -7,6 +7,7 @@ import io.github.wluhwluh.separation.core.dsp.StemOutputConsumer
 import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
 import io.github.wluhwluh.separation.core.model.PcmEncoding
 import io.github.wluhwluh.separation.core.model.SeparationAudioFormat
+import io.github.wluhwluh.separation.core.model.SeparationModelSource
 import io.github.wluhwluh.separation.core.model.SessionCreationException
 import io.github.wluhwluh.separation.core.model.SessionCreationFailureReason
 import kotlinx.coroutines.runBlocking
@@ -44,7 +45,9 @@ class NativeCpuInferenceSessionTest {
         )
 
         var createCalls = 0
+        var createFromBufferCalls = 0
         var lastModelPath: String? = null
+        var lastModelBytesSize: Int = -1
         var lastNumThreads: Int = -1
         var lastCreateThread: Thread? = null
         val configureHistory = mutableListOf<Int>()
@@ -68,6 +71,18 @@ class NativeCpuInferenceSessionTest {
         override fun create(modelPath: String, numThreads: Int): Long {
             createCalls++
             lastModelPath = modelPath
+            lastNumThreads = numThreads
+            lastCreateThread = Thread.currentThread()
+            createError?.let { throw it }
+            if (returnNullHandle) return 0L
+            val handle = nextHandle++
+            openHandles[handle] = MutableList(1) { SlotState() }
+            return handle
+        }
+
+        override fun createFromBuffer(modelBytes: ByteArray, numThreads: Int): Long {
+            createFromBufferCalls++
+            lastModelBytesSize = modelBytes.size
             lastNumThreads = numThreads
             lastCreateThread = Thread.currentThread()
             createError?.let { throw it }
@@ -366,6 +381,40 @@ class NativeCpuInferenceSessionTest {
         assertEquals(2, explicitSession.actualCpuThreads)
         assertEquals(2, bridge.lastNumThreads)
         explicitSession.close()
+    }
+
+    @Test
+    fun `runtime provider creates session from in-memory bytes and model sources`() = runBlocking {
+        val modelBytes = writeValidModel(cacheShape = intArrayOf(1, 189_184)).readBytes()
+        val bridge = FakeNativeBridge()
+        val provider = NativeCpuRuntimeProvider(
+            nativeBridge = bridge,
+            availableProcessorsProvider = { 6 },
+        )
+
+        val bufSession = provider.createSession(
+            modelSource = SeparationModelSource.fromBytes { modelBytes },
+            numThreads = null,
+        ).getOrThrow()
+        assertEquals(4, bufSession.actualCpuThreads)
+        assertEquals(1, bridge.createFromBufferCalls)
+        assertEquals(0, bridge.createCalls)
+        assertEquals(modelBytes.size, bridge.lastModelBytesSize)
+        bufSession.close()
+
+        val corruptRes = provider.createSession(ByteArray(32) { 0x7f }, numThreads = 2)
+        assertTrue(corruptRes.isFailure)
+        val corruptErr = corruptRes.exceptionOrNull() as? SessionCreationException
+        assertEquals(SessionCreationFailureReason.INVALID_TFLITE_FORMAT, corruptErr?.reason)
+        assertEquals(1, bridge.createFromBufferCalls)
+
+        val missingRes = provider.createSession(
+            modelSource = SeparationModelSource.fromFile(File(testDir, "does-not-exist.tflite")),
+        )
+        assertTrue(missingRes.isFailure)
+        val missingErr = missingRes.exceptionOrNull() as? SessionCreationException
+        assertEquals(SessionCreationFailureReason.MODEL_FILE_MISSING, missingErr?.reason)
+        assertEquals(0, bridge.createCalls)
     }
 
     @Test

@@ -1,24 +1,6 @@
 package io.github.wluhwluh.separation.core.model
 
 /**
- * Immutable release descriptor supplied by the host application for official model downloads and
- * hash verification.
- *
- * Why no default instance is bundled in the library: the library freezes only the model I/O and
- * streaming DSP contract ([BsLocoRgModelContract]), leaving model distribution provenance,
- * release pinning, and checksums under explicit host control.
- */
-data class PinnedReleaseModelSpec(
-    val modelId: String,
-    val contractId: String,
-    val releaseTag: String,
-    val assetFileName: String,
-    val primaryUrl: String,
-    val expectedByteSize: Long,
-    val expectedSha256: String,
-)
-
-/**
  * Frozen I/O, operator, and streaming DSP contract constants for `causal-bs-locorg-v2` (`L = 4`
  * lookahead) models exported with `--runtime-preset custom` for `bs-locorg-cpu-runtime`.
  */

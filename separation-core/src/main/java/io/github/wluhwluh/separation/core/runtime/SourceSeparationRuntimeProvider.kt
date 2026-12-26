@@ -1,5 +1,8 @@
 package io.github.wluhwluh.separation.core.runtime
 
+import io.github.wluhwluh.separation.core.model.ResolvedModelPayload
+import io.github.wluhwluh.separation.core.model.SeparationModelSource
+import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.nio.ByteBuffer
 
@@ -136,6 +139,32 @@ interface SourceSeparationRuntimeProvider {
         modelFile: File,
         numThreads: Int? = null,
     ): Result<SourceSeparationInferenceSession>
+
+    /** Creates a session directly from an in-memory `.tflite` FlatBuffer payload. */
+    suspend fun createSession(
+        modelBytes: ByteArray,
+        numThreads: Int? = null,
+    ): Result<SourceSeparationInferenceSession> = Result.failure(
+        UnsupportedOperationException("In-memory buffer session creation is not supported by this provider"),
+    )
+
+    /** Resolves [modelSource] and creates a session from either an on-disk file or memory buffer. */
+    suspend fun createSession(
+        modelSource: SeparationModelSource,
+        numThreads: Int? = null,
+    ): Result<SourceSeparationInferenceSession> {
+        val payload = try {
+            modelSource.resolve()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            return Result.failure(error)
+        }
+        return when (payload) {
+            is ResolvedModelPayload.FilePath -> createSession(payload.file, numThreads)
+            is ResolvedModelPayload.InMemoryBytes -> createSession(payload.bytes, numThreads)
+        }
+    }
 
     fun release() = Unit
 }

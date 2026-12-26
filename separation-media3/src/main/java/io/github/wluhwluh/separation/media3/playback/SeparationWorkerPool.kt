@@ -8,11 +8,11 @@ import io.github.wluhwluh.separation.core.diagnostics.SeparationDiagnostics
 import io.github.wluhwluh.separation.core.model.BlockProcessMetrics
 import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
 import io.github.wluhwluh.separation.core.model.EngineFormatFailureReason
-import io.github.wluhwluh.separation.core.model.LocalModelState
+import io.github.wluhwluh.separation.core.model.ResolvedModelPayload
 import io.github.wluhwluh.separation.core.model.SeparationAudioFormat
+import io.github.wluhwluh.separation.core.model.SeparationModelSource
 import io.github.wluhwluh.separation.core.model.SessionCreationException
 import io.github.wluhwluh.separation.core.model.SessionCreationFailureReason
-import io.github.wluhwluh.separation.core.repository.SourceSeparationModelRepository
 import io.github.wluhwluh.separation.core.runtime.SharedInferenceSessionPool
 import io.github.wluhwluh.separation.core.runtime.SourceSeparationRuntimeProvider
 import kotlinx.coroutines.runBlocking
@@ -97,7 +97,7 @@ internal interface SeparationWorkerListener {
  */
 internal class SeparationWorkerPool(
     private val runtimeProvider: SourceSeparationRuntimeProvider,
-    private val modelRepository: SourceSeparationModelRepository,
+    private val modelSource: SeparationModelSource,
     private val graceTimerScheduler: GraceTimerScheduler = DefaultGraceTimerScheduler(),
     private val ownsGraceTimerScheduler: Boolean = true,
     private val numCpuThreads: Int? = null,
@@ -880,32 +880,31 @@ internal class SeparationWorkerPool(
         if (SeparationDiagnostics.enabled) {
             SeparationDiagnostics.event("WORKER_SESSION_START", "epoch=$epoch")
         }
-        val inspectStartNs = System.nanoTime()
-        val modelState = try {
-            runBlocking { modelRepository.inspectLocalModel() }
+        val resolveStartNs = System.nanoTime()
+        val payload = try {
+            runBlocking { modelSource.resolve() }
         } catch (t: Throwable) {
+            val failureReason = (t as? SessionCreationException)?.reason
+                ?: SessionCreationFailureReason.MODEL_FILE_MISSING
             failSessionInit(
                 epoch = epoch,
-                reason = SessionCreationFailureReason.MODEL_FILE_MISSING,
+                reason = failureReason,
                 detail = t.message ?: t.javaClass.simpleName,
             )
             return
         }
-        val inspectDoneNs = System.nanoTime()
-
-        val presentModel = modelState as? LocalModelState.Present
-        if (presentModel == null) {
-            failSessionInit(
-                epoch = epoch,
-                reason = SessionCreationFailureReason.MODEL_FILE_MISSING,
-                detail = "Local separation model file is missing",
-            )
-            return
-        }
+        val resolveDoneNs = System.nanoTime()
 
         val createStartNs = System.nanoTime()
         val sessionResult = try {
-            runBlocking { runtimeProvider.createSession(presentModel.file, numThreads = numCpuThreads) }
+            runBlocking {
+                when (payload) {
+                    is ResolvedModelPayload.FilePath ->
+                        runtimeProvider.createSession(payload.file, numThreads = numCpuThreads)
+                    is ResolvedModelPayload.InMemoryBytes ->
+                        runtimeProvider.createSession(payload.bytes, numThreads = numCpuThreads)
+                }
+            }
         } catch (t: Throwable) {
             Result.failure(t)
         }
@@ -953,7 +952,7 @@ internal class SeparationWorkerPool(
             SeparationDiagnostics.event(
                 "WORKER_SESSION_READY",
                 "epoch=$epoch totalMs=${(readyNs - diagStartNs) / 1_000_000.0} " +
-                    "inspectMs=${(inspectDoneNs - inspectStartNs) / 1_000_000.0} " +
+                    "resolveMs=${(resolveDoneNs - resolveStartNs) / 1_000_000.0} " +
                     "createSessionMs=${(readyNs - createStartNs) / 1_000_000.0}",
             )
         }

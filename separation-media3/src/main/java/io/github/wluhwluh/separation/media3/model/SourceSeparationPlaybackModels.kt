@@ -1,8 +1,5 @@
 package io.github.wluhwluh.separation.media3.model
 
-import io.github.wluhwluh.separation.core.model.HashMatchStatus
-import io.github.wluhwluh.separation.core.model.LocalModelState
-import io.github.wluhwluh.separation.core.model.ModelTransferState
 import io.github.wluhwluh.separation.core.model.SessionCreationFailureReason
 import io.github.wluhwluh.separation.core.model.SourceSeparationMixCurve
 
@@ -79,8 +76,8 @@ sealed interface SeparationPlaybackEvent {
 }
 
 /**
- * Host-neutral headless controller state aggregating playback separation status, persisted mix
- * blend, and local model availability and transfer progress.
+ * Host-neutral headless controller state aggregating playback separation status and persisted mix
+ * blend.
  */
 data class SourceSeparationState(
     val enabled: Boolean = false,
@@ -90,34 +87,12 @@ data class SourceSeparationState(
     val performanceLoadPercent: Int? = null,
     val savedBlend: Float = SourceSeparationMixCurve.DEFAULT_BLEND,
     val liveBlend: Float = SourceSeparationMixCurve.DEFAULT_BLEND,
-    val localModelState: LocalModelState = LocalModelState.Missing,
-    val transferState: ModelTransferState = ModelTransferState.Idle,
     val isHydrating: Boolean = true,
     val externalBlockReasons: Set<SeparationExternalBlockReason> = emptySet(),
 ) {
     /** Whether any external route or host policy (e.g. Bit-Perfect, Cast) currently blocks separation. */
     val isExternallyBlocked: Boolean
         get() = externalBlockReasons.isNotEmpty()
-
-    /** Whether a local model artifact exists on disk and can be passed to session creation. */
-    val isModelReady: Boolean
-        get() = localModelState.isAvailableForSession
-
-    /** Whether separation can currently be enabled. */
-    val isReadyToEnable: Boolean
-        get() = isModelReady
-
-    /**
-     * Whether the installed local model SHA-256 differs from the host-pinned release digest
-     * (informational only; never blocks using a custom compatible model).
-     */
-    val hasCustomModelHashMismatch: Boolean
-        get() = (localModelState as? LocalModelState.Present)?.hashMatchStatus ==
-            HashMatchStatus.MISMATCH_WITH_PINNED
-
-    /** Whether a model download or local file import is currently in progress. */
-    val isTransferringModel: Boolean
-        get() = transferState is ModelTransferState.Transferring
 
     /** Whether separation is enabled while the current track is bypassed as unsupported. */
     val isUnsupportedTrack: Boolean

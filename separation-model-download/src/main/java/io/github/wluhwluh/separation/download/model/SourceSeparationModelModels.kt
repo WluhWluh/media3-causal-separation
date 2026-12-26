@@ -1,6 +1,24 @@
-package io.github.wluhwluh.separation.core.model
+package io.github.wluhwluh.separation.download.model
 
 import java.io.File
+
+/**
+ * Immutable release descriptor supplied by the host application for official model downloads and
+ * hash verification.
+ *
+ * Why no default instance is bundled in the library: the library freezes only the model I/O and
+ * streaming DSP contract ([io.github.wluhwluh.separation.core.model.BsLocoRgModelContract]),
+ * leaving model distribution provenance, release pinning, and checksums under explicit host control.
+ */
+data class PinnedReleaseModelSpec(
+    val modelId: String,
+    val contractId: String,
+    val releaseTag: String,
+    val assetFileName: String,
+    val primaryUrl: String,
+    val expectedByteSize: Long,
+    val expectedSha256: String,
+)
 
 enum class HashMatchStatus {
     MATCHES_PINNED,

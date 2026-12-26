@@ -1,20 +1,14 @@
 package io.github.wluhwluh.separation.media3.playback
 
-import android.net.Uri
 import io.github.wluhwluh.separation.core.model.BsLocoRgModelContract
-import io.github.wluhwluh.separation.core.model.HashMatchStatus
-import io.github.wluhwluh.separation.core.model.LocalModelState
-import io.github.wluhwluh.separation.core.model.ModelTransferState
 import io.github.wluhwluh.separation.core.model.PcmEncoding
-import io.github.wluhwluh.separation.core.model.PinnedReleaseModelSpec
+import io.github.wluhwluh.separation.core.model.ResolvedModelPayload
 import io.github.wluhwluh.separation.core.model.SeparationAudioFormat
+import io.github.wluhwluh.separation.core.model.SeparationModelSource
 import io.github.wluhwluh.separation.core.model.SessionCreationException
 import io.github.wluhwluh.separation.core.model.SessionCreationFailureReason
-import io.github.wluhwluh.separation.core.repository.SourceSeparationModelRepository
 import io.github.wluhwluh.separation.core.runtime.SourceSeparationInferenceSession
 import io.github.wluhwluh.separation.core.runtime.SourceSeparationRuntimeProvider
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -30,17 +24,6 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 class SeparationWorkerPoolTest {
-    private companion object {
-        val TEST_MODEL_SPEC = PinnedReleaseModelSpec(
-            modelId = "bs-locorg-unified-200kT-custom-fp16",
-            contractId = BsLocoRgModelContract.CONTRACT_ID,
-            releaseTag = "v2.0.0",
-            assetFileName = "unified-200kT-p3-custom-fp16.tflite",
-            primaryUrl = "https://example.invalid/unified-200kT-p3-custom-fp16.tflite",
-            expectedByteSize = 2_649_928L,
-            expectedSha256 = "5e425ce25227182c5a51db4931dcaa87881146c2cb0bce77879b3881818f1a45",
-        )
-    }
 
     private class FakeGraceTimerScheduler : GraceTimerScheduler {
         data class ScheduledEntry(
@@ -112,35 +95,25 @@ class SeparationWorkerPoolTest {
         }
     }
 
-    private class FakeModelRepository(
-        @Volatile var localState: LocalModelState,
-    ) : SourceSeparationModelRepository {
-        override val pinnedSpec: PinnedReleaseModelSpec = TEST_MODEL_SPEC
-        override val transferState: StateFlow<ModelTransferState> = MutableStateFlow(ModelTransferState.Idle)
-        val inspectThreadName = AtomicReference<String?>(null)
+    private class FakeModelSource(
+        @Volatile var payload: ResolvedModelPayload?,
+    ) : SeparationModelSource {
+        val resolveThreadName = AtomicReference<String?>(null)
 
-        override suspend fun inspectLocalModel(): LocalModelState {
-            inspectThreadName.set(Thread.currentThread().name)
-            return localState
+        override suspend fun resolve(): ResolvedModelPayload {
+            resolveThreadName.set(Thread.currentThread().name)
+            return payload ?: throw SessionCreationException(
+                reason = SessionCreationFailureReason.MODEL_FILE_MISSING,
+                message = "Test model source is missing",
+            )
         }
-
-        override suspend fun downloadOfficialModel(): Result<LocalModelState.Present> =
-            Result.failure(UnsupportedOperationException())
-
-        override suspend fun downloadModelFromUrl(url: String): Result<LocalModelState.Present> =
-            Result.failure(UnsupportedOperationException())
-
-        override suspend fun importLocalModel(uri: Uri): Result<LocalModelState.Present> =
-            Result.failure(UnsupportedOperationException())
-
-        override fun cancelTransfer() = Unit
-        override suspend fun deleteLocalModel() = Unit
     }
 
     private class FakeRuntimeProvider(
         private val sessionBuilder: (File) -> Result<FakeInferenceSession>,
     ) : SourceSeparationRuntimeProvider {
         val createCalls = AtomicInteger(0)
+        val createFromBytesCalls = AtomicInteger(0)
         val createdSessions = CopyOnWriteArrayList<FakeInferenceSession>()
         val createThreadName = AtomicReference<String?>(null)
 
@@ -153,15 +126,21 @@ class SeparationWorkerPoolTest {
             return sessionBuilder(modelFile).onSuccess { createdSessions.add(it) }
         }
 
+        override suspend fun createSession(
+            modelBytes: ByteArray,
+            numThreads: Int?,
+        ): Result<SourceSeparationInferenceSession> {
+            createFromBytesCalls.incrementAndGet()
+            createThreadName.set(Thread.currentThread().name)
+            return sessionBuilder(File("in-memory-${modelBytes.size}.tflite"))
+                .onSuccess { createdSessions.add(it) }
+        }
+
         override fun release() = Unit
     }
 
-    private fun presentModelState(): LocalModelState.Present = LocalModelState.Present(
-        file = File("fake-model.tflite"),
-        byteSize = 2_649_928L,
-        sha256 = TEST_MODEL_SPEC.expectedSha256,
-        hashMatchStatus = HashMatchStatus.MATCHES_PINNED,
-    )
+    private fun presentModelPayload(): ResolvedModelPayload =
+        ResolvedModelPayload.FilePath(File("fake-model.tflite"))
 
     private val stereo44k = SeparationAudioFormat(
         sampleRateHz = BsLocoRgModelContract.SAMPLE_RATE_HZ,
@@ -172,7 +151,7 @@ class SeparationWorkerPoolTest {
     @Test
     fun coldStartRunsOffCallerThreadProcessesChunksAndConservesEosFrames() {
         val callerThread = Thread.currentThread().name
-        val modelRepo = FakeModelRepository(presentModelState())
+        val modelSource = FakeModelSource(ResolvedModelPayload.InMemoryBytes(ByteArray(32)))
         val runtimeProvider = FakeRuntimeProvider { Result.success(FakeInferenceSession()) }
         val wetRing = WetStemRingBuffer()
         val readyLatch = CountDownLatch(1)
@@ -181,7 +160,7 @@ class SeparationWorkerPoolTest {
 
         val pool = SeparationWorkerPool(
             runtimeProvider = runtimeProvider,
-            modelRepository = modelRepo,
+            modelSource = modelSource,
             graceTimerScheduler = FakeGraceTimerScheduler(),
             threadPrioritySetter = {},
         )
@@ -202,9 +181,10 @@ class SeparationWorkerPoolTest {
             assertTrue("Session should become ready asynchronously", readyLatch.await(3, TimeUnit.SECONDS))
             assertTrue(stream.isSessionReady)
             assertTrue(
-                "Expected worker thread prefix, got ${modelRepo.inspectThreadName.get()}",
-                modelRepo.inspectThreadName.get()?.startsWith(SeparationWorkerPool.WORKER_THREAD_NAME) == true,
+                "Expected worker thread prefix, got ${modelSource.resolveThreadName.get()}",
+                modelSource.resolveThreadName.get()?.startsWith(SeparationWorkerPool.WORKER_THREAD_NAME) == true,
             )
+            assertEquals(1, runtimeProvider.createFromBytesCalls.get())
             assertNotEquals(callerThread, runtimeProvider.createThreadName.get())
 
             val gen = stream.invalidateGeneration()
@@ -234,7 +214,7 @@ class SeparationWorkerPoolTest {
 
     @Test
     fun coldStartFailuresReportTransientReasonsWithoutPersistingErrorState() {
-        val modelRepo = FakeModelRepository(LocalModelState.Missing)
+        val modelSource = FakeModelSource(null)
         val failNextCreate = AtomicBoolean(true)
         val runtimeProvider = FakeRuntimeProvider {
             if (failNextCreate.getAndSet(false)) {
@@ -255,7 +235,7 @@ class SeparationWorkerPoolTest {
 
         val pool = SeparationWorkerPool(
             runtimeProvider = runtimeProvider,
-            modelRepository = modelRepo,
+            modelSource = modelSource,
             graceTimerScheduler = FakeGraceTimerScheduler(),
             threadPrioritySetter = {},
         )
@@ -281,7 +261,7 @@ class SeparationWorkerPoolTest {
             assertFalse(stream.isSessionReady)
 
             // Attempt 2: model present, but FlatBuffer / contract validation fails.
-            modelRepo.localState = presentModelState()
+            modelSource.payload = presentModelPayload()
             assertTrue(stream.ensureSessionStarted())
             assertTrue(secondFailLatch.await(3, TimeUnit.SECONDS))
             assertEquals(SessionCreationFailureReason.MODEL_CONTRACT_MISMATCH, failures[1])
@@ -308,7 +288,7 @@ class SeparationWorkerPoolTest {
         }
         val pool = SeparationWorkerPool(
             runtimeProvider = runtimeProvider,
-            modelRepository = FakeModelRepository(presentModelState()),
+            modelSource = FakeModelSource(presentModelPayload()),
             graceTimerScheduler = FakeGraceTimerScheduler(),
             threadPrioritySetter = {},
         )
@@ -363,7 +343,7 @@ class SeparationWorkerPoolTest {
         val wetRing = WetStemRingBuffer()
         val pool = SeparationWorkerPool(
             runtimeProvider = FakeRuntimeProvider { Result.success(session) },
-            modelRepository = FakeModelRepository(presentModelState()),
+            modelSource = FakeModelSource(presentModelPayload()),
             graceTimerScheduler = FakeGraceTimerScheduler(),
             threadPrioritySetter = {},
         )
@@ -429,7 +409,7 @@ class SeparationWorkerPoolTest {
         val wetRing = WetStemRingBuffer()
         val pool = SeparationWorkerPool(
             runtimeProvider = FakeRuntimeProvider { Result.success(slowSession) },
-            modelRepository = FakeModelRepository(presentModelState()),
+            modelSource = FakeModelSource(presentModelPayload()),
             graceTimerScheduler = FakeGraceTimerScheduler(),
             nanoTimeProvider = fakeClockNs::get,
             threadPrioritySetter = {},
@@ -480,7 +460,7 @@ class SeparationWorkerPoolTest {
 
         val pool = SeparationWorkerPool(
             runtimeProvider = runtimeProvider,
-            modelRepository = FakeModelRepository(presentModelState()),
+            modelSource = FakeModelSource(presentModelPayload()),
             graceTimerScheduler = timer,
             threadPrioritySetter = {},
         )
@@ -546,7 +526,7 @@ class SeparationWorkerPoolTest {
         val runtime = FakeRuntimeProvider { Result.success(session) }
         val pool = SeparationWorkerPool(
             runtimeProvider = runtime,
-            modelRepository = FakeModelRepository(presentModelState()),
+            modelSource = FakeModelSource(presentModelPayload()),
             graceTimerScheduler = FakeGraceTimerScheduler(),
             threadPrioritySetter = {},
         )

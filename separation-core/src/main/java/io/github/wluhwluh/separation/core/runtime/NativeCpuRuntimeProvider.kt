@@ -42,6 +42,28 @@ class NativeCpuRuntimeProvider internal constructor(
         }
     }
 
+    override suspend fun createSession(
+        modelBytes: ByteArray,
+        numThreads: Int?,
+    ): Result<SourceSeparationInferenceSession> {
+        currentCoroutineContext().ensureActive()
+        val targetThreads = numThreads?.coerceAtLeast(1)
+            ?: recommendedCpuThreads(availableProcessorsProvider())
+        return try {
+            Result.success(
+                NativeCpuInferenceSession.createFromBytes(
+                    modelBytes = modelBytes,
+                    numThreads = targetThreads,
+                    nativeBridge = nativeBridge,
+                ),
+            )
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            Result.failure(error)
+        }
+    }
+
     companion object {
         const val MAX_DEFAULT_CPU_THREADS = 4
 

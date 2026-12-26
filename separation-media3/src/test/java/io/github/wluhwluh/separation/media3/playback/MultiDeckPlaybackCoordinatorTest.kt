@@ -12,11 +12,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.audio.AudioOffloadSupport
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.source.MediaSource
-import io.github.wluhwluh.separation.core.model.HashMatchStatus
-import io.github.wluhwluh.separation.core.model.LocalModelState
-import io.github.wluhwluh.separation.core.model.ModelTransferState
-import io.github.wluhwluh.separation.core.model.PinnedReleaseModelSpec
-import io.github.wluhwluh.separation.core.repository.SourceSeparationModelRepository
+import io.github.wluhwluh.separation.core.model.ResolvedModelPayload
+import io.github.wluhwluh.separation.core.model.SeparationModelSource
 import io.github.wluhwluh.separation.core.runtime.SourceSeparationInferenceSession
 import io.github.wluhwluh.separation.core.runtime.SourceSeparationRuntimeProvider
 import io.github.wluhwluh.separation.media3.model.SeparationExternalBlockReason
@@ -45,21 +42,9 @@ import java.util.concurrent.atomic.AtomicLong
 @OptIn(UnstableApi::class)
 class MultiDeckPlaybackCoordinatorTest {
 
-    private class FakeModelRepo : SourceSeparationModelRepository {
-        private val file = File.createTempFile("multi-deck-model", ".tflite").apply { deleteOnExit() }
-        override val pinnedSpec: PinnedReleaseModelSpec? = null
-        override val transferState: StateFlow<ModelTransferState> = MutableStateFlow(ModelTransferState.Idle)
-        override suspend fun inspectLocalModel(): LocalModelState = LocalModelState.Present(
-            file = file,
-            byteSize = 2048L,
-            sha256 = "0".repeat(64),
-            hashMatchStatus = HashMatchStatus.NO_PINNED_SPEC,
-        )
-        override suspend fun downloadOfficialModel(): Result<LocalModelState.Present> = Result.failure(UnsupportedOperationException())
-        override suspend fun downloadModelFromUrl(url: String): Result<LocalModelState.Present> = Result.failure(UnsupportedOperationException())
-        override suspend fun importLocalModel(uri: android.net.Uri): Result<LocalModelState.Present> = Result.failure(UnsupportedOperationException())
-        override fun cancelTransfer() = Unit
-        override suspend fun deleteLocalModel() = Unit
+    private fun fakeModelSource(): SeparationModelSource {
+        val file = File.createTempFile("multi-deck-model", ".tflite").apply { deleteOnExit() }
+        return SeparationModelSource { ResolvedModelPayload.FilePath(file) }
     }
 
     private class ControlledSession(
@@ -201,7 +186,7 @@ class MultiDeckPlaybackCoordinatorTest {
         postOverlapOverloadGraceMs: Long = PlaybackSeparationCoordinator.DEFAULT_POST_OVERLAP_OVERLOAD_GRACE_MS,
     ): PlaybackSeparationCoordinator = PlaybackSeparationCoordinator(
         runtimeProvider = runtime,
-        modelRepository = FakeModelRepo(),
+        modelSource = fakeModelSource(),
         passthroughProbe = DefaultPassthroughFallbackProbe(ffmpegSupports = { false }, mediaCodecHasPcmDecoder = { false }),
         graceTimerSchedulerFactory = { graceScheduler },
         audioDeviceRouteMonitorFactory = { null },

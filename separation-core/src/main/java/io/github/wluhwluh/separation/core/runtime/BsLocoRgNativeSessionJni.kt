@@ -5,6 +5,7 @@ import java.nio.ByteBuffer
 internal interface BsLocoRgNativeBridge {
     fun isNativeFp16Supported(): Boolean
     fun create(modelPath: String, numThreads: Int): Long
+    fun createFromBuffer(modelBytes: ByteArray, numThreads: Int): Long
     fun configurePairCount(handle: Long, pairCount: Int)
     fun ensurePairCapacity(handle: Long, minPairCount: Int)
     fun runPair(
@@ -117,6 +118,9 @@ internal object BsLocoRgNativeSessionJni {
 
     @JvmStatic
     external fun nativeCreate(modelPath: String, numThreads: Int): Long
+
+    @JvmStatic
+    external fun nativeCreateFromBuffer(modelBytes: ByteArray, numThreads: Int): Long
 
     @JvmStatic
     external fun nativeConfigurePairCount(handle: Long, pairCount: Int)
@@ -256,6 +260,11 @@ internal object DefaultBsLocoRgNativeBridge : BsLocoRgNativeBridge {
     override fun create(modelPath: String, numThreads: Int): Long {
         BsLocoRgNativeSessionJni.ensureLoaded()
         return BsLocoRgNativeSessionJni.nativeCreate(modelPath, numThreads)
+    }
+
+    override fun createFromBuffer(modelBytes: ByteArray, numThreads: Int): Long {
+        BsLocoRgNativeSessionJni.ensureLoaded()
+        return BsLocoRgNativeSessionJni.nativeCreateFromBuffer(modelBytes, numThreads)
     }
 
     override fun configurePairCount(handle: Long, pairCount: Int) {

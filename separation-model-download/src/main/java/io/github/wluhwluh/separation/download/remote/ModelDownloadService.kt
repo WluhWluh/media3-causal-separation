@@ -1,8 +1,8 @@
-package io.github.wluhwluh.separation.core.remote
+package io.github.wluhwluh.separation.download.remote
 
-import io.github.wluhwluh.separation.core.model.ModelTransferException
-import io.github.wluhwluh.separation.core.model.ModelTransferFailureReason
-import io.github.wluhwluh.separation.core.model.PinnedReleaseModelSpec
+import io.github.wluhwluh.separation.download.model.ModelTransferException
+import io.github.wluhwluh.separation.download.model.ModelTransferFailureReason
+import io.github.wluhwluh.separation.download.model.PinnedReleaseModelSpec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job

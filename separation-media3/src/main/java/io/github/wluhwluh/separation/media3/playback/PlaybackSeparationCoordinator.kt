@@ -14,9 +14,9 @@ import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.trackselection.TrackSelector
 import io.github.wluhwluh.separation.core.diagnostics.SeparationDiagnostics
 import io.github.wluhwluh.separation.core.model.EngineFormatFailureReason
+import io.github.wluhwluh.separation.core.model.SeparationModelSource
 import io.github.wluhwluh.separation.core.model.SessionCreationFailureReason
 import io.github.wluhwluh.separation.core.model.SourceSeparationMixCurve
-import io.github.wluhwluh.separation.core.repository.SourceSeparationModelRepository
 import io.github.wluhwluh.separation.core.runtime.SourceSeparationRuntimeProvider
 import io.github.wluhwluh.separation.media3.model.SeparationExternalBlockReason
 import io.github.wluhwluh.separation.media3.model.SeparationPlaybackEvent
@@ -134,7 +134,7 @@ data class PlaybackSeparationSnapshot(
 @OptIn(UnstableApi::class)
 class PlaybackSeparationCoordinator internal constructor(
     private val runtimeProvider: SourceSeparationRuntimeProvider,
-    private val modelRepository: SourceSeparationModelRepository,
+    private val modelSource: SeparationModelSource,
     private val passthroughProbe: PassthroughFallbackProbe,
     private val graceTimerSchedulerFactory: () -> GraceTimerScheduler,
     private val audioDeviceRouteMonitorFactory: () -> AudioDeviceRouteMonitor?,
@@ -155,13 +155,13 @@ class PlaybackSeparationCoordinator internal constructor(
     constructor(
         context: Context,
         runtimeProvider: SourceSeparationRuntimeProvider,
-        modelRepository: SourceSeparationModelRepository,
+        modelSource: SeparationModelSource,
         passthroughProbe: PassthroughFallbackProbe = DefaultPassthroughFallbackProbe(),
         numCpuThreads: Int? = null,
         autoMonitorAudioRouteChanges: Boolean = true,
     ) : this(
         runtimeProvider = runtimeProvider,
-        modelRepository = modelRepository,
+        modelSource = modelSource,
         passthroughProbe = passthroughProbe,
         graceTimerSchedulerFactory = { DefaultGraceTimerScheduler() },
         audioDeviceRouteMonitorFactory = {
@@ -1007,7 +1007,7 @@ class PlaybackSeparationCoordinator internal constructor(
         if (existing != null) return existing
         return SeparationWorkerPool(
             runtimeProvider = runtimeProvider,
-            modelRepository = modelRepository,
+            modelSource = modelSource,
             graceTimerScheduler = graceTimerSchedulerFactory(),
             ownsGraceTimerScheduler = true,
             numCpuThreads = numCpuThreads,

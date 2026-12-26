@@ -37,7 +37,7 @@ object TfliteFlatBufferContractInspector {
 
         return try {
             RandomAccessFile(modelFile, "r").use { file ->
-                FlatBufferReader(file).inspect()
+                FlatBufferReader(RandomAccessFileBinarySource(file)).inspect()
             }
         } catch (exception: InvalidTfliteFlatBuffer) {
             TfliteModelCheckResult.InvalidFormat(
@@ -52,10 +52,80 @@ object TfliteFlatBufferContractInspector {
         }
     }
 
-    private class FlatBufferReader(
+    fun inspect(modelBytes: ByteArray): TfliteModelCheckResult {
+        if (modelBytes.isEmpty()) {
+            return TfliteModelCheckResult.InvalidFormat("Model byte buffer is empty")
+        }
+        return try {
+            FlatBufferReader(ByteArrayBinarySource(modelBytes)).inspect()
+        } catch (exception: InvalidTfliteFlatBuffer) {
+            TfliteModelCheckResult.InvalidFormat(
+                exception.message ?: "Malformed TFLite FlatBuffer",
+            )
+        }
+    }
+
+    private interface BinarySource {
+        val length: Long
+        fun readBytes(offset: Int, count: Int): ByteArray
+        fun intAt(offset: Int): Int
+        fun unsignedShortAt(offset: Int): Int
+        fun byteAt(offset: Int): Int
+    }
+
+    private class RandomAccessFileBinarySource(
         private val file: RandomAccessFile,
+    ) : BinarySource {
+        override val length: Long = file.length()
+
+        override fun readBytes(offset: Int, count: Int): ByteArray {
+            val bytes = ByteArray(count)
+            file.seek(offset.toLong())
+            file.readFully(bytes)
+            return bytes
+        }
+
+        override fun intAt(offset: Int): Int {
+            file.seek(offset.toLong())
+            return Integer.reverseBytes(file.readInt())
+        }
+
+        override fun unsignedShortAt(offset: Int): Int {
+            file.seek(offset.toLong())
+            return file.readUnsignedByte() or (file.readUnsignedByte() shl 8)
+        }
+
+        override fun byteAt(offset: Int): Int {
+            file.seek(offset.toLong())
+            return file.readUnsignedByte()
+        }
+    }
+
+    private class ByteArrayBinarySource(
+        private val data: ByteArray,
+    ) : BinarySource {
+        override val length: Long = data.size.toLong()
+
+        override fun readBytes(offset: Int, count: Int): ByteArray =
+            data.copyOfRange(offset, offset + count)
+
+        override fun intAt(offset: Int): Int =
+            (data[offset].toInt() and 0xff) or
+                ((data[offset + 1].toInt() and 0xff) shl 8) or
+                ((data[offset + 2].toInt() and 0xff) shl 16) or
+                ((data[offset + 3].toInt() and 0xff) shl 24)
+
+        override fun unsignedShortAt(offset: Int): Int =
+            (data[offset].toInt() and 0xff) or
+                ((data[offset + 1].toInt() and 0xff) shl 8)
+
+        override fun byteAt(offset: Int): Int = data[offset].toInt() and 0xff
+    }
+
+    private class FlatBufferReader(
+        private val source: BinarySource,
     ) {
-        private val fileLength = file.length()
+        private val fileLength = source.length
 
         fun inspect(): TfliteModelCheckResult {
             if (fileLength < 8L) invalid("File is shorter than a TFLite header")
@@ -291,9 +361,7 @@ object TfliteFlatBufferContractInspector {
             val dataStart = checkedOffset(strStart.toLong() + 4L)
             val lenInt = length.toInt()
             requireRange(dataStart, lenInt)
-            val bytes = ByteArray(lenInt)
-            file.seek(dataStart.toLong())
-            file.readFully(bytes)
+            val bytes = source.readBytes(dataStart, lenInt)
             return String(bytes, StandardCharsets.UTF_8)
         }
 
@@ -369,8 +437,7 @@ object TfliteFlatBufferContractInspector {
 
         private fun intAt(offset: Int): Int {
             requireRange(offset, 4)
-            file.seek(offset.toLong())
-            return Integer.reverseBytes(file.readInt())
+            return source.intAt(offset)
         }
 
         private fun uintAt(offset: Int): Long {
@@ -379,14 +446,12 @@ object TfliteFlatBufferContractInspector {
 
         private fun unsignedShortAt(offset: Int): Int {
             requireRange(offset, 2)
-            file.seek(offset.toLong())
-            return file.readUnsignedByte() or (file.readUnsignedByte() shl 8)
+            return source.unsignedShortAt(offset)
         }
 
         private fun byteAt(offset: Int): Int {
             requireRange(offset, 1)
-            file.seek(offset.toLong())
-            return file.readUnsignedByte()
+            return source.byteAt(offset)
         }
 
         private fun requireRange(offset: Int, size: Int) {
